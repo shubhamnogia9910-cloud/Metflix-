@@ -212,7 +212,7 @@ def send_movie_to_user(chat_id, channel_id, message_id):
             text += "\n\n🍿 Powered By : Metflix"
 
         # 🔥 clickable caption
-        final_caption = f'<a href="{CHANNEL_LINK}">{text}</a>'
+        final_caption = text
 
         # 🔥 send movie
         data = {

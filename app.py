@@ -212,7 +212,7 @@ def send_movie_to_user(chat_id, channel_id, message_id):
             text += "\n\n🍿 Powered By : Metflix"
 
         # 🔥 clickable caption
-        final_caption = text
+        final_caption = f'<a href="{CHANNEL_LINK}">{text}</a>'
 
         # 🔥 send movie
         data = {
@@ -794,8 +794,24 @@ def filter_results_by_quality(results, selected_quality):
 
 
 # =========================================================
-# 🔥 PREMIUM BUTTON BUILDER
+# 🔥 PREMIUM BUTTON BUILDER — METFLIX PURPLE EDITION
 # =========================================================
+
+# 🎨 QUALITY EMOJI MAP — Purple vibe with distinct active/inactive feel
+QUALITY_EMOJI = {
+    "480P":  {"active": "🟣 480P ✦", "inactive": "▫️ 480P"},
+    "540P":  {"active": "🟣 540P ✦", "inactive": "▫️ 540P"},
+    "576P":  {"active": "🟣 576P ✦", "inactive": "▫️ 576P"},
+    "720P":  {"active": "🟣 720P ✦", "inactive": "▫️ 720P"},
+    "1080P": {"active": "🟣 1080P ✦", "inactive": "▫️ 1080P"},
+    "2160P": {"active": "🟣 2160P ✦", "inactive": "▫️ 2160P"},
+    "4K":    {"active": "🟣 4K ✦",    "inactive": "▫️ 4K"},
+    "HEVC":  {"active": "🟣 HEVC ✦",  "inactive": "▫️ HEVC"},
+    "10BIT": {"active": "🟣 10BIT ✦", "inactive": "▫️ 10BIT"},
+}
+
+# 🎬 Movie button emojis — rotating for visual variety
+MOVIE_EMOJIS = ["🎬", "🎥", "📽️", "🍿", "🎞️", "🎦", "🌟", "💫", "⚡", "🔥"]
 
 def build_buttons(
     results,
@@ -804,26 +820,23 @@ def build_buttons(
     total,
     selected_quality="all"
 ):
-
     buttons = []
-
     limit = 9
-
     current_page = (offset // limit) + 1
     total_pages = max(1, (total + limit - 1) // limit)
 
     # =====================================================
-    # 🎞 QUALITY BUTTONS
+    # 🎨 QUALITY FILTER ROW — Purple active, plain inactive
     # =====================================================
 
     available_qualities = get_available_qualities(results)
-
     quality_row = []
 
-    all_text = "✨ All"
-
+    # ALL button
     if selected_quality == "all":
-        all_text = "🟣 All"
+        all_text = "🟣 All ✦"    # Active — purple highlight
+    else:
+        all_text = "▫️ All"       # Inactive — plain
 
     quality_row.append({
         "text": all_text,
@@ -831,38 +844,39 @@ def build_buttons(
     })
 
     for quality in available_qualities:
-
-        text = quality
-
+        q_upper = quality.upper()
         if selected_quality.lower() == quality.lower():
-            text = f"🟣 {quality}"
+            # Active — purple dot + checkmark star
+            btn_text = QUALITY_EMOJI.get(q_upper, {}).get("active", f"🟣 {quality} ✦")
+        else:
+            # Inactive — small square, clean look
+            btn_text = QUALITY_EMOJI.get(q_upper, {}).get("inactive", f"▫️ {quality}")
 
         quality_row.append({
-            "text": text,
+            "text": btn_text,
             "callback_data": f"quality|{quality}|{query}"
         })
 
-    chunk_size = 4
-
-    for i in range(0, len(quality_row), chunk_size):
-        buttons.append(quality_row[i:i + chunk_size])
+    # Max 4 per row
+    for i in range(0, len(quality_row), 4):
+        buttons.append(quality_row[i:i + 4])
 
     # =====================================================
-    # 📦 GET ALL
+    # 📨 SEND ALL BUTTON — Full width, premium look
     # =====================================================
 
     buttons.append([
         {
-            "text": "📦 Send All Files Via PM",
+            "text": "╔══ 📨 Send All Files to DM ══╗",
             "callback_data": f"getall|{query}|{offset}|{selected_quality}"
         }
     ])
 
     # =====================================================
-    # 🎬 MOVIE BUTTONS
+    # 🎬 MOVIE BUTTONS — Rotating emoji, clean title
     # =====================================================
 
-    for movie in results:
+    for idx, movie in enumerate(results):
 
         raw_caption = (
             movie.get("caption")
@@ -871,22 +885,18 @@ def build_buttons(
         )
 
         clean_caption = clean_movie_title(raw_caption)
-
         qualities = extract_quality(raw_caption)
 
-        quality_tag = ""
-
+        # Quality badge — short & clean
         if qualities:
-            quality_tag = " • ".join(qualities[:2])
-
-        short_title = clean_caption[:45]
-
-        if quality_tag:
-            button_text = f"🟢 {short_title} • {quality_tag}"
+            quality_badge = " · ".join(qualities[:2])
+            short_title = clean_caption[:38]
+            button_text = f"{MOVIE_EMOJIS[idx % len(MOVIE_EMOJIS)]} {short_title}  [{quality_badge}]"
         else:
-            button_text = f"🟢 {short_title}"
+            short_title = clean_caption[:48]
+            button_text = f"{MOVIE_EMOJIS[idx % len(MOVIE_EMOJIS)]} {short_title}"
 
-        button_text = button_text[:60]
+        button_text = button_text[:64]
 
         buttons.append([
             {
@@ -900,97 +910,77 @@ def build_buttons(
         ])
 
     # =====================================================
-    # 📄 PAGE INFO
+    # 📄 PAGE INFO — Center display
     # =====================================================
 
     buttons.append([
         {
-            "text": f"📄 Page {current_page} / {total_pages}",
+            "text": f"━━━  📄 Page {current_page} / {total_pages}  ━━━",
             "callback_data": "noop"
         }
     ])
 
     # =====================================================
-    # ⏮ PAGINATION
+    # ⏮ NAVIGATION ROW — Clean arrows
     # =====================================================
 
     nav_row = []
 
     if current_page > 1:
-
         nav_row.append({
             "text": "⏮ First",
-            "callback_data":
-                f"page|{query}|0|{selected_quality}"
+            "callback_data": f"page|{query}|0|{selected_quality}"
         })
 
     if offset > 0:
-
         prev_offset = max(0, offset - limit)
-
         nav_row.append({
-            "text": "◀ Prev",
-            "callback_data":
-                f"page|{query}|{prev_offset}|{selected_quality}"
+            "text": "◀️ Prev",
+            "callback_data": f"page|{query}|{prev_offset}|{selected_quality}"
         })
 
     if offset + limit < total:
-
         next_offset = offset + limit
-
         nav_row.append({
-            "text": "Next ▶",
-            "callback_data":
-                f"page|{query}|{next_offset}|{selected_quality}"
+            "text": "Next ▶️",
+            "callback_data": f"page|{query}|{next_offset}|{selected_quality}"
         })
 
     if current_page < total_pages:
-
-        last_offset = ((total_pages - 1) * limit)
-
+        last_offset = (total_pages - 1) * limit
         nav_row.append({
             "text": "Last ⏭",
-            "callback_data":
-                f"page|{query}|{last_offset}|{selected_quality}"
+            "callback_data": f"page|{query}|{last_offset}|{selected_quality}"
         })
 
     if nav_row:
         buttons.append(nav_row)
 
     # =====================================================
-    # 🔢 PAGE BUTTONS
+    # 🔢 PAGE NUMBER BUTTONS — Current page = purple dot
     # =====================================================
 
     page_row = []
-
     start_page = max(1, current_page - 2)
     end_page = min(total_pages, current_page + 2)
 
     for page in range(start_page, end_page + 1):
-
         page_offset = (page - 1) * limit
-
         if page == current_page:
-
             page_row.append({
-                "text": f"• {page} •",
+                "text": f"🟣 {page} 🟣",   # Active page — purple both sides
                 "callback_data": "noop"
             })
-
         else:
-
             page_row.append({
                 "text": str(page),
-                "callback_data":
-                    f"page|{query}|{page_offset}|{selected_quality}"
+                "callback_data": f"page|{query}|{page_offset}|{selected_quality}"
             })
 
     if page_row:
         buttons.append(page_row)
 
-    return {
-        "inline_keyboard": buttons
-    }
+    return {"inline_keyboard": buttons}
 
 def build_movie_overview(movie):
     """
@@ -1463,49 +1453,7 @@ content only for our members. 👇"""
             # ✅ success message
             send_message(
                 target_chat,
-                f"✅ Sent {sent} files successfully"
-            )
-
-            return {"ok": True}
- 
-
-            # 🔥 GROUP → SEND TO DM
-            if str(chat_id).startswith("-"):
-
-                send_message(
-                    chat_id,
-                    "📦 Files are being sent in your DM..."
-                )
-
-                target_chat = user_id
-
-            else:
-                target_chat = chat_id
-
-            # 📦 SEND ALL FILES
-            sent = 0
-
-            for movie in results:
-
-                try:
-                    send_movie_to_user(
-                        target_chat,
-                        movie["channel_id"],
-                        movie["message_id"]
-                    )
-
-                    sent += 1
-
-                    # 🔥 anti flood
-                    time.sleep(0.8)
-
-                except Exception as e:
-                    logger.error(f"GetAll Error: {e}")
-
-            # ✅ success message
-            send_message(
-                target_chat,
-                f"✅ Successfully sent {sent} files 🎉"
+                f"✅ Sent {sent} files successfully 🎉"
             )
 
             return {"ok": True}
@@ -1574,27 +1522,6 @@ content only for our members. 👇"""
 
             return {"ok": True}
 
-            # 🔥 EDIT SAME MESSAGE
-            requests.post(
-                f"{API_URL}/editMessageReplyMarkup",
-                data={
-                    "chat_id": chat_id,
-                    "message_id": q["message"]["message_id"],
-                    "reply_markup": json.dumps(
-                        build_buttons(
-                            results,
-                            query,
-                            offset,
-                            total,
-                            selected_quality
-                        )
-                    )
-                }
-            )
-
-            return {"ok": True}
-
-    # -------- CHANNEL POST (unchanged)
     if "channel_post" in update:
         msg = update["channel_post"]
         chat_id = msg["chat"]["id"]

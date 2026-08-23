@@ -20,6 +20,7 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 BOT_USERNAME = os.getenv("BOT_USERNAME")  # 🔥 ADD
+SITE_URL = os.getenv("SITE_URL", "https://aainix.com")  # 🔥 ADD — Aainix promo link, falls back to production domain if env var isn't set
 STORAGE_CHANNELS = list(map(int, os.getenv("STORAGE_CHANNELS").split(",")))
 FORCE_CHANNEL_IDS = list(map(int, os.getenv("FORCE_CHANNEL_IDS", "").split(","))) if os.getenv("FORCE_CHANNEL_IDS") else []
 FORCE_GROUP_IDS = list(map(int, os.getenv("FORCE_GROUP_IDS", "").split(","))) if os.getenv("FORCE_GROUP_IDS") else []
@@ -211,8 +212,27 @@ def send_movie_to_user(chat_id, channel_id, message_id):
         if "Powered By : Metflix" not in text:
             text += "\n\n🍿 Powered By : Metflix"
 
-        # 🔥 clickable caption
+        # 🔥 clickable caption (movie info — unchanged, still links to the channel)
         final_caption = f'<a href="{CHANNEL_LINK}">{text}</a>'
+
+        # =====================================================
+        # 🔥 AAINIX PROMO (this revision — ADDITIVE ONLY)
+        #
+        # Appended AFTER the existing clickable movie caption,
+        # separated by one blank line. This is a SEPARATE <a>
+        # tag — it does not touch, wrap, or alter the movie
+        # caption's own link (CHANNEL_LINK) above in any way.
+        # Every existing line of logic above this point is
+        # untouched.
+        # =====================================================
+
+        aainix_promo = (
+            f'\n\n🎯 <b>Confused ki aaj kya dekhein? AAINIX try karo!</b>\n'
+            f'Movie/series decide karna ab easy — bina spoilers, bina confusion.\n'
+            f'🌐 <a href="{SITE_URL}">aainix.com</a>'
+        )
+
+        final_caption += aainix_promo
 
         # 🔥 send movie
         data = {

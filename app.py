@@ -1,361 +1,320 @@
+"""
+Metflix Bot  —  PHASE 1
+-----------------------
+✔ Colourful inline buttons (Bot API 9.4 `style`: primary / success / danger)
+✔ Clean premium layout, size + quality labels on file buttons
+✔ answerCallbackQuery everywhere (no more stuck loading spinner)
+✔ Dead code removed, bugs fixed (see notes in the delivery message)
+
+Env vars: BOT_TOKEN, BOT_USERNAME, SITE_URL, STORAGE_CHANNELS,
+          FORCE_CHANNEL_IDS, FORCE_GROUP_IDS, FORCE_CHANNEL_USERNAME,
+          FORCE_GROUP_USERNAME, SUPABASE_URL, SUPABASE_KEY, TMDB_API_KEY
+"""
+
 import os
-import logging
-import requests
-import time
-import threading
 import re
 import json
-from flask import Flask, request
-from dotenv import load_dotenv
+import time
+import html
+import logging
+import threading
 from datetime import datetime, timezone
-from difflib import get_close_matches
 from concurrent.futures import ThreadPoolExecutor
 
-CACHE = {}
-CACHE_TTL = 600  # seconds
-CACHE_TIME = {}
+import requests
+from flask import Flask, request
+from dotenv import load_dotenv
 
 # ---------------- LOAD ENV ----------------
 load_dotenv()
 
+
+def _int_list(name):
+    raw = os.getenv(name, "") or ""
+    return [int(x) for x in raw.replace(" ", "").split(",") if x]
+
+
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-BOT_USERNAME = os.getenv("BOT_USERNAME")  # 🔥 ADD
-SITE_URL = os.getenv("SITE_URL", "https://aainix.com")  # 🔥 ADD — Aainix promo link, falls back to production domain if env var isn't set
-STORAGE_CHANNELS = list(map(int, os.getenv("STORAGE_CHANNELS").split(",")))
-FORCE_CHANNEL_IDS = list(map(int, os.getenv("FORCE_CHANNEL_IDS", "").split(","))) if os.getenv("FORCE_CHANNEL_IDS") else []
-FORCE_GROUP_IDS = list(map(int, os.getenv("FORCE_GROUP_IDS", "").split(","))) if os.getenv("FORCE_GROUP_IDS") else []
-FORCE_CHANNEL_USERNAME = os.getenv("FORCE_CHANNEL_USERNAME")
-FORCE_GROUP_USERNAME = os.getenv("FORCE_GROUP_USERNAME")
-SUPABASE_URL = os.getenv("SUPABASE_URL")
+BOT_USERNAME = (os.getenv("BOT_USERNAME") or "").lstrip("@")
+SITE_URL = os.getenv("SITE_URL", "https://aainix.com")
+STORAGE_CHANNELS = _int_list("STORAGE_CHANNELS")
+FORCE_CHANNEL_IDS = _int_list("FORCE_CHANNEL_IDS")
+FORCE_GROUP_IDS = _int_list("FORCE_GROUP_IDS")
+FORCE_CHANNEL_USERNAME = (os.getenv("FORCE_CHANNEL_USERNAME") or "").lstrip("@")
+FORCE_GROUP_USERNAME = (os.getenv("FORCE_GROUP_USERNAME") or "").lstrip("@")
+SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 TMDB_API_KEY = os.getenv("TMDB_API_KEY")
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
-SUPABASE_API = f"{SUPABASE_URL}/rest/v1/movies"
 
 HEADERS = {
     "apikey": SUPABASE_KEY,
     "Authorization": f"Bearer {SUPABASE_KEY}",
-    "Content-Type": "application/json"
+    "Content-Type": "application/json",
 }
+
+ALL_TABLES = [
+    "movies_a_e", "movies_f_j", "movies_k_o",
+    "movies_p_t", "movies_u_z", "movies_0_9",
+]
+
+# ---------------- SETTINGS ----------------
+LIMIT = 9            # files per page
+FETCH_CAP = 300      # max rows fetched per table per search
+CACHE_TTL = 600      # seconds
+CACHE_MAX = 200      # max cached searches (Render free = small RAM)
+
+# 🎨 Button colours — change a colour here and it updates everywhere.
+# Valid values: "primary" (blue), "success" (green), "danger" (red), None (default)
+STYLE_FILE = "primary"      # movie / file buttons
+STYLE_CONTROL = "success"   # Send All, quality chips, Verify
+STYLE_ACTIVE = "primary"    # currently selected quality chip
+STYLE_NAV = "danger"        # First / Prev / Next / Last / Close
+STYLE_PAGE = "success"      # current page number
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("bot")
 
 app = Flask(__name__)
 
-# ---------------- BASIC ----------------
-def get_search_tables(query):
-    """
-    Decide which Supabase movie tables to search based on the first letter of the query.
-    Handles letters a-z and digits 0-9.
-    Adds fallback tables in case nothing matches.
-    """
-    query = clean_title(query)
-    first = query[0].lower() if query else ""
-    tables = []
+CACHE = {}          # query -> (timestamp, [results])
+CHAT_INFO = {}      # chat_id -> {"title":..., "username":...}
+INSERTED_IDS = set()
 
-    if first in "abcde":
-        tables.append("movies_a_e")
-    elif first in "fghij":
-        tables.append("movies_f_j")
-    elif first in "klmno":
-        tables.append("movies_k_o")
-    elif first in "pqrst":
-        tables.append("movies_p_t")
-    elif first in "uvwxyz":
-        tables.append("movies_u_z")
-    elif first in "0123456789":
-        tables.append("movies_0_9")
-    else:
-        pass  # nothing for special chars
 
-    # 🔥 fallback tables in case no results found in main table
-    fallback_tables = ["movies_a_e", "movies_f_j", "movies_k_o", "movies_p_t", "movies_u_z", "movies_0_9"]
-    tables += fallback_tables
+# =========================================================
+# 🔧 TELEGRAM HELPERS
+# =========================================================
 
-    # Remove duplicates just in case
-    return list(dict.fromkeys(tables))
-    
+def esc(text):
+    """HTML-escape user/DB text before putting it in a parse_mode=HTML message."""
+    return html.escape(str(text if text is not None else ""), quote=False)
 
-def search_table(table, clean_query, limit):
-    url = f"{SUPABASE_URL}/rest/v1/{table}?select=*&title=ilike.%{clean_query}%&limit={limit}"
 
+def tg(method, timeout=10, **data):
+    """Single place for every Telegram API call. Never raises."""
     try:
-        res = requests.get(url, headers=HEADERS, timeout=5)
-        data = res.json()
-        if isinstance(data, list):
-            return data
-    except:
-        return []
-
-    return []
-
-    
-def send_message(chat_id, text, buttons=None):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-
-    data = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML"
-    }
-
-    if buttons:
-        data["reply_markup"] = json.dumps(buttons)
-
-    try:
-        res = requests.post(url, data=data).json()
-
+        res = requests.post(f"{API_URL}/{method}", data=data, timeout=timeout).json()
         if not res.get("ok"):
-            logger.error(f"Telegram Error: {res}")
-            return None
-
-        return res["result"]["message_id"]
-
+            logger.warning(f"Telegram {method} failed: {res}")
+        return res
     except Exception as e:
-        logger.error(f"Send Message Error: {e}")
-        return None
+        logger.error(f"Telegram {method} error: {e}")
+        return {"ok": False}
 
-def copy_message(chat_id, from_chat_id, message_id):
-    requests.post(f"{API_URL}/copyMessage", data={
-        "chat_id": chat_id,
-        "from_chat_id": from_chat_id,
-        "message_id": message_id
-    })
 
- 
-def send_movie_to_user(chat_id, channel_id, message_id):
-    try:
-        CHANNEL_LINK = "https://t.me/Metflix_Official_Movies"
+def btn(text, cb=None, url=None, switch=None, style=None):
+    """Build one inline button dict (with optional colour style)."""
+    b = {"text": text}
+    if cb is not None:
+        b["callback_data"] = cb
+    if url:
+        b["url"] = url
+    if switch is not None:
+        b["switch_inline_query_current_chat"] = switch
+    if style:
+        b["style"] = style
+    return b
 
-        # 🔥 find correct table
-        table = None
 
-        all_tables = [
-            "movies_a_e",
-            "movies_f_j",
-            "movies_k_o",
-            "movies_p_t",
-            "movies_u_z",
-            "movies_0_9"
-        ]
+def send_message(chat_id, text, buttons=None):
+    data = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if buttons and buttons.get("inline_keyboard"):
+        data["reply_markup"] = json.dumps(buttons)
+    res = tg("sendMessage", **data)
+    return res["result"]["message_id"] if res.get("ok") else None
 
-        movie_data = None
 
-        # 🔥 search movie in tables
-        for t in all_tables:
+def send_photo(chat_id, photo, caption, buttons=None):
+    data = {"chat_id": chat_id, "photo": photo, "caption": caption, "parse_mode": "HTML"}
+    if buttons and buttons.get("inline_keyboard"):
+        data["reply_markup"] = json.dumps(buttons)
+    res = tg("sendPhoto", **data)
+    return res["result"]["message_id"] if res.get("ok") else None
 
-            url = (
-                f"{SUPABASE_URL}/rest/v1/{t}"
-                f"?select=caption"
-                f"&message_id=eq.{message_id}"
-                f"&channel_id=eq.{channel_id}"
-                f"&limit=1"
-            )
 
-            try:
-                res = requests.get(
-                    url,
-                    headers=HEADERS,
-                    timeout=3
-                )
+def edit_markup(chat_id, message_id, buttons):
+    tg("editMessageReplyMarkup", chat_id=chat_id, message_id=message_id,
+       reply_markup=json.dumps(buttons))
 
-                if res.status_code == 200:
-                    data = res.json()
 
-                    if data:
-                        movie_data = data[0]
-                        table = t
-                        break
+def delete_message_later(chat_id, message_id, delay=180):
+    def _delete():
+        time.sleep(delay)
+        tg("deleteMessage", chat_id=chat_id, message_id=message_id)
 
-            except Exception as e:
-                logger.error(f"Caption Fetch Error: {e}")
+    threading.Thread(target=_delete, daemon=True).start()
 
-        # 🔥 fallback caption
-        text = "📥 Download Movie"
 
-        # ✅ got caption from DB
-        if movie_data and movie_data.get("caption"):
+def autodelete_in_groups(chat_id, msg_id):
+    if msg_id and str(chat_id).startswith("-100"):
+        delete_message_later(chat_id, msg_id, 180)
 
-            text = movie_data["caption"]
 
-            # ✅ normalize line endings
-            text = text.replace("\r\n", "\n").replace("\r", "\n")
+# =========================================================
+# 🧹 CLEANING
+# =========================================================
 
-            # ✅ replace unwanted nickname
-            text = re.sub(
-                r'filmy\s*men',
-                'Metflix',
-                text,
-                flags=re.IGNORECASE
-            )
-
-            # ✅ remove only links
-            text = re.sub(r'https?://\S+', '', text)
-            text = re.sub(r'www\.\S+', '', text)
-
-            # ✅ remove usernames only
-            text = re.sub(r'@\w+', '', text)
-
-            # ✅ remove hashtags only
-            text = re.sub(r'#\w+', '', text)
-
-            # ✅ preserve original formatting
-            lines = [line.rstrip() for line in text.split("\n")]
-            text = "\n".join(lines).strip()
-
-            # ✅ fallback safety
-            if len(text.strip()) < 3:
-                text = "📥 Download Movie"
-
-        # ✅ always add branding
-        if "Powered By : Metflix" not in text:
-            text += "\n\n🍿 Powered By : Metflix"
-
-        # 🔥 clickable caption (movie info — unchanged, still links to the channel)
-        final_caption = f'<a href="{CHANNEL_LINK}">{text}</a>'
-
-        # =====================================================
-        # 🔥 AAINIX PROMO (this revision — ADDITIVE ONLY)
-        #
-        # Appended AFTER the existing clickable movie caption,
-        # separated by one blank line. This is a SEPARATE <a>
-        # tag — it does not touch, wrap, or alter the movie
-        # caption's own link (CHANNEL_LINK) above in any way.
-        # Every existing line of logic above this point is
-        # untouched.
-        # =====================================================
-
-        aainix_promo = (
-            f'\n\n🎯 <b>Confused ki aaj kya dekhein? AAINIX try karo!</b>\n'
-            f'Movie/series decide karna ab easy — bina spoilers, bina confusion.\n'
-            f'🌐 <a href="{SITE_URL}">aainix.com</a>'
-        )
-
-        final_caption += aainix_promo
-
-        # 🔥 send movie
-        data = {
-            "chat_id": chat_id,
-            "from_chat_id": channel_id,
-            "message_id": message_id,
-            "caption": final_caption,
-            "parse_mode": "HTML"
-        }
-
-        res = requests.post(
-            f"{API_URL}/copyMessage",
-            data=data,
-            timeout=10
-        )
-
-        result = res.json()
-
-        # ❌ fallback
-        if not result.get("ok"):
-
-            logger.warning(f"copyMessage failed: {result}")
-
-            requests.post(
-                f"{API_URL}/sendMessage",
-                data={
-                    "chat_id": chat_id,
-                    "text": final_caption,
-                    "parse_mode": "HTML"
-                },
-                timeout=5
-            )
-
-        else:
-            logger.info("Movie sent successfully")
-
-    except Exception as e:
-        logger.error(f"Send movie error: {e}")
-
-def join_buttons(user_id):
-    not_joined = get_not_joined_chats(user_id)
-
-    buttons = []
-
-    for chat_id in not_joined:
-        try:
-            chat = requests.get(f"{API_URL}/getChat", params={
-                "chat_id": chat_id
-            }).json()
-
-            if not chat.get("ok"):
-                continue
-
-            title = chat["result"].get("title", "Join")
-            username = chat["result"].get("username")
-
-            if username:
-                url = f"https://t.me/{username}"
-            else:
-                continue  # skip private without username
-
-            buttons.append([{
-                "text": f"📢 {title}",
-                "url": url
-            }])
-
-        except:
-            continue
-
-    # ✅ Verify button always last
-    if buttons:
-        buttons.append([{
-            "text": "✅ Verify",
-            "callback_data": "verify"
-        }])
-
-    return {"inline_keyboard": buttons}
-
-# ---------------- CLEAN ----------------
 def clean_title(text):
     text = text.lower()
-    remove = ["mkv","mp4","720p","1080p","480p","bluray","hdrip","webdl","x264","hindi","english","dual audio","download"]
+    remove = ["mkv", "mp4", "720p", "1080p", "480p", "bluray", "hdrip", "webdl",
+              "x264", "hindi", "english", "dual audio", "download"]
     for w in remove:
         text = text.replace(w, "")
     text = re.sub(r'[^a-z0-9\s]', '', text)
     text = re.sub(r'\s+', ' ', text).strip()
     return text.title()
 
-# ---------------- TMDB FULL ----------------
+
+def safe_query(text, max_bytes=44):
+    """
+    Normalise the user's query so it can safely travel inside callback_data
+    (Telegram limit = 64 bytes). Removes '|' (our separator) and trims length.
+    """
+    q = re.sub(r'[|\s]+', ' ', text or '').strip()
+    raw = q.encode("utf-8")
+    if len(raw) > max_bytes:
+        q = raw[:max_bytes].decode("utf-8", "ignore").rstrip()
+    return q
+
+
+# =========================================================
+# 🗄 SEARCH TABLES
+# =========================================================
+
+def get_search_tables(query):
+    """Main table first (by first letter), then all others as fallback —
+    a title like 'Rajini The Jailer 2' is stored under 'R' but searched as 'jailer'."""
+    query = clean_title(query)
+    first = query[0].lower() if query else ""
+    tables = []
+
+    if first:
+        if first in "abcde":
+            tables.append("movies_a_e")
+        elif first in "fghij":
+            tables.append("movies_f_j")
+        elif first in "klmno":
+            tables.append("movies_k_o")
+        elif first in "pqrst":
+            tables.append("movies_p_t")
+        elif first in "uvwxyz":
+            tables.append("movies_u_z")
+        elif first in "0123456789":
+            tables.append("movies_0_9")
+
+    tables += ALL_TABLES
+    return list(dict.fromkeys(tables))
+
+
+# =========================================================
+# 🔒 JOIN CHECK
+# =========================================================
+
+def get_not_joined_chats(user_id):
+    all_chats = FORCE_CHANNEL_IDS + FORCE_GROUP_IDS
+    not_joined = []
+
+    for chat_id in all_chats:
+        try:
+            res = requests.get(f"{API_URL}/getChatMember",
+                               params={"chat_id": chat_id, "user_id": user_id},
+                               timeout=5).json()
+
+            if not res.get("ok") or "result" not in res:
+                not_joined.append(chat_id)
+                continue
+
+            if res["result"].get("status", "") not in ["member", "administrator", "creator"]:
+                not_joined.append(chat_id)
+
+        except Exception:
+            not_joined.append(chat_id)
+
+    return not_joined
+
+
+def get_chat_info(chat_id):
+    if chat_id in CHAT_INFO:
+        return CHAT_INFO[chat_id]
+    try:
+        res = requests.get(f"{API_URL}/getChat", params={"chat_id": chat_id}, timeout=5).json()
+        if res.get("ok"):
+            info = {"title": res["result"].get("title", "Join"),
+                    "username": res["result"].get("username")}
+            CHAT_INFO[chat_id] = info
+            return info
+    except Exception as e:
+        logger.error(f"getChat error: {e}")
+    return None
+
+
+def join_buttons(user_id, not_joined=None):
+    """One coloured Join button per missing chat + a green Verify button."""
+    if not_joined is None:
+        not_joined = get_not_joined_chats(user_id)
+
+    rows = []
+    for chat_id in not_joined:
+        info = get_chat_info(chat_id)
+        if info and info.get("username"):
+            rows.append([btn(f"Join {info['title']}", url=f"https://t.me/{info['username']}",
+                             style="primary")])
+
+    # fallback if the chats are private / lookup failed
+    if not rows and FORCE_CHANNEL_USERNAME:
+        rows.append([btn("Join Channel", url=f"https://t.me/{FORCE_CHANNEL_USERNAME}",
+                         style="primary")])
+
+    if rows:
+        rows.append([btn("Verify", cb="verify", style=STYLE_CONTROL)])
+
+    return {"inline_keyboard": rows}
+
+
+LOCKED_TEXT = (
+    "<b>Access Locked</b>\n\n"
+    "Movies & series unlock karne ke liye neeche diye channel join karo, "
+    "phir <b>Verify</b> dabao.\n\n"
+    "Join karte hi unlimited movies aapke liye open ho jaayengi."
+)
+
+
+def check_access(chat_id, user_id):
+    """True if the user joined everything. Otherwise shows the locked screen."""
+    not_joined = get_not_joined_chats(user_id)
+    if not not_joined:
+        return True
+    send_message(chat_id, LOCKED_TEXT, join_buttons(user_id, not_joined))
+    return False
+
+
+# =========================================================
+# 🎬 TMDB
+# =========================================================
+
 def get_tmdb_data(query):
     try:
-        # 🔥 CLEAN QUERY FOR TMDB
         query = clean_title(query)
+        if not query:
+            return None
 
-        url = "https://api.themoviedb.org/3/search/movie"
-        params = {
-            "api_key": TMDB_API_KEY,
-            "query": query
-        }
-
-        res = requests.get(url, params=params).json()
-
-        logger.info(f"TMDB RESPONSE: {res}")  # 🔥 DEBUG
+        res = requests.get("https://api.themoviedb.org/3/search/movie",
+                           params={"api_key": TMDB_API_KEY, "query": query},
+                           timeout=5).json()
 
         if not res.get("results"):
             return None
 
         movie = res["results"][0]
-
-        title = movie.get("title", "Unknown")
-        year = movie.get("release_date", "")[:4]
-        rating = movie.get("vote_average", "N/A")
-        overview = movie.get("overview", "")
         poster_path = movie.get("poster_path")
 
-        poster = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else None
-
         return {
-            "title": title,
-            "year": year,
-            "rating": rating,
-            "overview": overview,
-            "poster": poster
+            "title": movie.get("title", "Unknown"),
+            "year": (movie.get("release_date") or "")[:4],
+            "rating": movie.get("vote_average", "N/A"),
+            "overview": movie.get("overview") or "",
+            "poster": f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else None,
         }
 
     except Exception as e:
@@ -363,368 +322,153 @@ def get_tmdb_data(query):
         return None
 
 
-def send_photo(chat_id, photo, caption, buttons=None):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
-
-    data = {
-        "chat_id": chat_id,
-        "photo": photo,
-        "caption": caption,
-        "parse_mode": "HTML"
-    }
-
-    if buttons:
-        data["reply_markup"] = json.dumps(buttons)
-
-    res = requests.post(url, data=data).json()
-
-    return res["result"]["message_id"]  # 🔥
-
-
-def expire_message(chat_id, message_id):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText"
-
-    data = {
-        "chat_id": chat_id,
-        "message_id": message_id,
-        "text": "⏳ This request has expired. Please search again."
-    }
-
-    requests.post(url, data=data)
-
-
-
-
-def delete_message_later(chat_id, message_id, delay=180):
-    def delete():
-        time.sleep(delay)
-
-        url = f"https://api.telegram.org/bot{BOT_TOKEN}/deleteMessage"
-        data = {
-            "chat_id": chat_id,
-            "message_id": message_id
-        }
-
-        try:
-            requests.post(url, data=data)
-        except Exception as e:
-            print("Delete error:", e)
-
-    threading.Thread(target=delete).start()
-
-# ---------------- JOIN CHECK (MULTIPLE) ---------------- 
-
-def get_not_joined_chats(user_id):
-    not_joined = []
-
-    all_chats = []
-
-    if FORCE_CHANNEL_IDS:
-        all_chats.extend(FORCE_CHANNEL_IDS)
-
-    if FORCE_GROUP_IDS:
-        all_chats.extend(FORCE_GROUP_IDS)
-
-    for chat_id in all_chats:
-        try:
-            res = requests.get(f"{API_URL}/getChatMember", params={
-                "chat_id": chat_id,
-                "user_id": user_id
-            }).json()
-
-            if not res.get("ok") or "result" not in res:
-                not_joined.append(chat_id)
-                continue
-
-            status = res["result"].get("status", "")
-
-            if status not in ["member", "administrator", "creator"]:
-                not_joined.append(chat_id)
-
-        except:
-            not_joined.append(chat_id)
-
-    return not_joined
-
-def is_joined(user_id):
+def result_caption(tmdb, total):
+    year = f" ({esc(tmdb['year'])})" if tmdb.get("year") else ""
     try:
-        return len(get_not_joined_chats(user_id)) == 0
-    except Exception as e:
-        logger.error(f"JOIN ERROR: {e}")
-        return False
-        
-# ------------------ SEARCH -------------------
+        rating = f"{float(tmdb['rating']):.1f}"
+    except (TypeError, ValueError):
+        rating = "N/A"
 
-def search_in_table(table, clean_query, limit, offset=0):
+    caption = f"<b>{esc(tmdb['title'])}</b>{year}\n★ <b>{rating}</b> / 10"
+
+    overview = tmdb.get("overview", "").strip()
+    if overview:
+        short = overview[:140].rstrip() + ("..." if len(overview) > 140 else "")
+        caption += f"\n\n<blockquote>{esc(short)}</blockquote>"
+
+    caption += f"\n\n<b>{total}</b> files found. Select your file:"
+    return caption
+
+
+# =========================================================
+# 🔍 SEARCH
+# =========================================================
+
+def search_in_table(table, clean_query, limit):
     try:
-        # 🔥 Smart pattern
         pattern = "%".join(clean_query.split())
 
-        url = (
-            f"{SUPABASE_URL}/rest/v1/{table}"
-            f"?select=*"
-            f"&title=ilike.%{pattern}%"
-            f"&limit={limit}"
-            f"&offset={offset}"
+        res = requests.get(
+            f"{SUPABASE_URL}/rest/v1/{table}",
+            headers=HEADERS,
+            params={
+                "select": "title,caption,message_id,channel_id",
+                "title": f"ilike.%{pattern}%",
+                "limit": limit,
+            },
+            timeout=8,
         )
-
-        res = requests.get(url, headers=HEADERS, timeout=5)
 
         if res.status_code != 200:
             logger.error(f"Supabase Error {table}: {res.text}")
             return []
 
         data = res.json()
-
-        if isinstance(data, list):
-            return data
+        return data if isinstance(data, list) else []
 
     except Exception as e:
         logger.error(f"Table Search Error ({table}): {e}")
+        return []
 
-    return []
-    
 
-def search_movies(query, offset=0, limit=9):
-    try:
-        now = time.time()
+def _cache_put(query, data):
+    now = time.time()
+    if len(CACHE) >= CACHE_MAX:
+        for k in [k for k, (ts, _) in CACHE.items() if now - ts >= CACHE_TTL]:
+            CACHE.pop(k, None)
+        while len(CACHE) >= CACHE_MAX:          # still full → drop oldest
+            CACHE.pop(min(CACHE, key=lambda k: CACHE[k][0]), None)
+    CACHE[query] = (now, data)
 
-        # ⚡ CACHE HIT (FULL DATA CACHE)
-        if query in CACHE and now - CACHE_TIME.get(query, 0) < CACHE_TTL:
-            full_data, total = CACHE[query]
-            return full_data[offset: offset + limit], total
 
-        clean_query = clean_title(query).lower()
-        tables = get_search_tables(clean_query)
+def get_all_results(query):
+    """Full unique result list for a query (cached)."""
+    now = time.time()
+    hit = CACHE.get(query)
+    if hit and now - hit[0] < CACHE_TTL:
+        return hit[1]
 
+    clean_query = clean_title(query).lower()
+    if not clean_query:
+        return []
+
+    tables = get_search_tables(clean_query)
+
+    with ThreadPoolExecutor(max_workers=len(ALL_TABLES)) as executor:
+        futures = [executor.submit(search_in_table, t, clean_query, FETCH_CAP) for t in tables]
         results = []
+        for f in futures:
+            results.extend(f.result() or [])
 
-        # 🔥 SMART FETCH (important for pagination)
-        fetch_limit = offset + limit + 50
+    seen, unique = set(), []
+    for m in results:
+        key = (m.get("message_id"), m.get("channel_id"))
+        if key not in seen:
+            seen.add(key)
+            unique.append(m)
 
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            futures = [
-                executor.submit(search_in_table, t, clean_query, fetch_limit, 0)
-                for t in tables
-            ]
+    _cache_put(query, unique)
+    return unique
 
-            for f in futures:
-                data = f.result()
-                if data:
-                    results.extend(data)
 
-        # ❌ REMOVE DUPLICATES
-        seen = set()
-        unique = []
-        for m in results:
-            key = (m["message_id"], m["channel_id"])
-            if key not in seen:
-                seen.add(key)
-                unique.append(m)
-
-        total = len(unique)
-
-        # ✅ SAVE CACHE (FULL RESULT)
-        CACHE[query] = (unique, total)
-        CACHE_TIME[query] = now
-
-        # ✅ REAL PAGINATION
-        final = unique[offset: offset + limit]
-
-        return final, total
-
+def search_movies(query, offset=0, limit=LIMIT):
+    try:
+        data = get_all_results(query)
+        return data[offset: offset + limit], len(data)
     except Exception as e:
         logger.error(f"Search Error: {e}")
         return [], 0
- 
-# ---------------- FUZZY ----------------
-        
+
+
 def fuzzy(query):
     try:
         clean_query = clean_title(query).lower()
-
         if len(clean_query) <= 3:
             return []
 
         tables = get_search_tables(clean_query)
+
+        def one(table):
+            try:
+                r = requests.get(f"{SUPABASE_URL}/rest/v1/{table}", headers=HEADERS,
+                                 params={"select": "title", "title": f"ilike.%{clean_query}%",
+                                         "limit": 5}, timeout=5).json()
+                return [i["title"] for i in r if "title" in i] if isinstance(r, list) else []
+            except Exception:
+                return []
+
         suggestions = []
+        with ThreadPoolExecutor(max_workers=len(ALL_TABLES)) as executor:
+            for titles in executor.map(one, tables):
+                suggestions.extend(titles)
 
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            futures = []
-
-            for table in tables:
-                url = f"{SUPABASE_URL}/rest/v1/{table}?select=title&title=ilike.%{clean_query}%&limit=5"
-                futures.append(executor.submit(requests.get, url, headers=HEADERS, timeout=5))
-
-            for f in futures:
-                try:
-                    res = f.result().json()
-                    if isinstance(res, list):
-                        suggestions.extend([i["title"] for i in res if "title" in i])
-                except:
-                    pass
-
-        # ❌ duplicates remove
         return list(dict.fromkeys(suggestions))[:10]
 
     except Exception as e:
         logger.error(f"Fuzzy Error: {e}")
         return []
-        
 
-# ----------------------------- INSERT -----------------------------
-# ✅ Fast duplicate cache
-INSERTED_IDS = set()
-
-
-def insert_movie(title, message_id, caption, channel_id, file_id):
-    try:
-        # 🔥 Clean + normalized title
-        clean_title_str = clean_title(title)
-
-        # 🔥 Get main table only
-        table = get_search_tables(clean_title_str)[0]
-
-        # ---------------- CLEAN CAPTION ----------------
-        def clean_for_insert(caption_text):
-            if not caption_text:
-                return ""
-
-            # ✅ normalize line endings only
-            caption_text = caption_text.replace("\r\n", "\n").replace("\r", "\n")
-
-            # ✅ remove usernames only
-            caption_text = re.sub(r'(?<!\w)@[\w_]+', '', caption_text)
-
-            # ✅ remove links only
-            caption_text = re.sub(r'https?://\S+', '', caption_text)
-            caption_text = re.sub(r'www\.\S+', '', caption_text)
-
-            # ✅ remove hashtags only
-            caption_text = re.sub(r'(?<!\w)#\w+', '', caption_text)
-
-            # ✅ DO NOT TOUCH INTERNAL SPACING
-            # keep original spacing exactly same
-
-            # ✅ remove only trailing spaces after cleanup
-            lines = [line.rstrip() for line in caption_text.split("\n")]
-
-            # ✅ preserve original formatting exactly
-            final_caption = "\n".join(lines).strip()
-
-            return final_caption
-
-        clean_cap = clean_for_insert(caption)
-
-        # ---------------- INSERT CHECK ----------------
-        def insert_if_not_exists(table_name):
-
-            # ✅ safer unique cache
-            cache_key = f"{channel_id}_{message_id}"
-
-            # 🔥 local cache hit
-            if cache_key in INSERTED_IDS:
-                return f"Skipped {table_name} (cache duplicate)"
-
-            # 🔥 duplicate check ONLY by message_id + channel_id
-            url_check = (
-                f"{SUPABASE_URL}/rest/v1/{table_name}"
-                f"?select=message_id"
-                f"&message_id=eq.{message_id}"
-                f"&channel_id=eq.{channel_id}"
-                f"&limit=1"
-            )
-
-            try:
-                res_check = requests.get(
-                    url_check,
-                    headers=HEADERS,
-                    timeout=5
-                )
-
-                # 🔥 invalid response safety
-                if res_check.status_code != 200:
-                    return f"Check failed {table_name} - {res_check.text}"
-
-                existing = res_check.json()
-
-                # 🔥 already exists
-                if existing:
-                    INSERTED_IDS.add(cache_key)
-                    return f"Skipped {table_name} (already exists)"
-
-                # ---------------- INSERT DATA ----------------
-                data = {
-                    "title": clean_title_str,
-                    "message_id": message_id,
-                    "channel_id": channel_id,
-                    "caption": clean_cap,
-                    "file_id": file_id,
-                    "created_at": datetime.now(timezone.utc).isoformat()
-                }
-
-                # 🔥 insert movie
-                res = requests.post(
-                    f"{SUPABASE_URL}/rest/v1/{table_name}",
-                    json=data,
-                    headers=HEADERS,
-                    timeout=5
-                )
-
-                # ✅ success
-                if res.status_code in [200, 201]:
-                    INSERTED_IDS.add(cache_key)
-                    return f"Inserted {table_name} → {message_id}"
-
-                # ❌ failed
-                return f"Insert failed {table_name} → {res.text}"
-
-            except Exception as e:
-                return f"Insert error {table_name} → {e}"
-
-        # ---------------- EXECUTE ----------------
-        result = insert_if_not_exists(table)
-
-        logger.info(result)
-
-    except Exception as e:
-        logger.error(f"insert_movie fatal error: {e}")
-
-# ---------------- BUTTON BUILDER ----------------
 
 # =========================================================
-# 🎯 EXTRACT QUALITY
+# 🎞 QUALITY / SIZE / FILTERS
 # =========================================================
+
+QUALITY_ORDER = ["480P", "720P", "1080P", "2160P", "4K", "HEVC", "10BIT"]
+QUALITY_RE = re.compile(r'(?<![a-z0-9])(480p|720p|1080p|2160p|4k|hevc|10bit)(?![a-z0-9])', re.I)
+SIZE_RE = re.compile(r'(\d+(?:\.\d+)?)\s*(GB|MB)', re.I)
+
 
 def extract_quality(text):
-
-    text = text.lower()
-
-    qualities = []
-
-    quality_map = [
-        "480p",
-        "720p",
-        "1080p",
-        "2160p",
-        "4k",
-        "hevc",
-        "10bit"
-    ]
-
-    for q in quality_map:
-        if q.lower() in text:
-            qualities.append(q.upper())
-
-    return list(dict.fromkeys(qualities))
+    found = [m.upper() for m in QUALITY_RE.findall(text or "")]
+    return list(dict.fromkeys(found))
 
 
-# =========================================================
-# 🎯 CLEAN TITLE
-# =========================================================
+def extract_size(text):
+    m = SIZE_RE.search(text or "")
+    return f"{m.group(1)} {m.group(2).upper()}" if m else ""
+
 
 def clean_movie_title(text):
-
     if not text:
         return "Movie"
 
@@ -732,857 +476,569 @@ def clean_movie_title(text):
     text = re.sub(r'#\w+', '', text)
     text = re.sub(r'http\S+', '', text)
 
-    remove_words = [
-        "HDRip",
-        "WEB-DL",
-        "BluRay",
-        "x264",
-        "x265"
-    ]
-
-    for word in remove_words:
+    for word in ["HDRip", "WEB-DL", "BluRay", "x264", "x265"]:
         text = re.sub(word, '', text, flags=re.IGNORECASE)
 
-    text = re.sub(r'\s+', ' ', text).strip()
+    return re.sub(r'\s+', ' ', text).strip()
 
-    return text
-
-
-# =========================================================
-# 🎯 GET AVAILABLE QUALITIES
-# =========================================================
 
 def get_available_qualities(results):
-
     found = set()
-
     for movie in results:
+        found.update(extract_quality(movie.get("caption") or movie.get("title") or ""))
+    return [q for q in QUALITY_ORDER if q in found]
 
-        caption = (
-            movie.get("caption")
-            or movie.get("title")
-            or ""
-        )
-
-        q = extract_quality(caption)
-
-        for item in q:
-            found.add(item)
-
-    priority = [
-        "480P",
-        "720P",
-        "1080P",
-        "2160P",
-        "4K",
-        "HEVC",
-        "10BIT"
-    ]
-
-    final = []
-
-    for p in priority:
-        if p in found:
-            final.append(p)
-
-    return final
-
-
-# =========================================================
-# 🎯 FILTER RESULTS
-# =========================================================
 
 def filter_results_by_quality(results, selected_quality):
-
-    if selected_quality.lower() == "all":
+    if not selected_quality or selected_quality.lower() == "all":
         return results
 
-    filtered = []
+    want = selected_quality.upper()
+    return [m for m in results
+            if want in extract_quality(m.get("caption") or m.get("title") or "")]
 
+
+def get_view(query, offset=0, quality="all"):
+    """Everything needed to draw one page: (page_items, filtered_total, qualities)."""
+    all_results = get_all_results(query)
+    qualities = get_available_qualities(all_results)
+    filtered = filter_results_by_quality(all_results, quality)
+    return filtered[offset: offset + LIMIT], len(filtered), qualities
+
+
+# =========================================================
+# 🔥 PREMIUM BUTTON BUILDER
+# =========================================================
+
+def movie_label(movie):
+    """'2.91 GB » Jailer 2 (2026) 1080p Telugu'  — clean, no emoji clutter."""
+    raw = movie.get("caption") or movie.get("title") or "Movie"
+    first_line = raw.split("\n")[0]
+    if len(first_line.strip()) < 3:
+        first_line = movie.get("title") or "Movie"
+
+    size = extract_size(raw)
+    title = clean_movie_title(first_line)
+    title = SIZE_RE.sub("", title).strip(" »|•-:·")
+    title = re.sub(r'\s+', ' ', title) or "Movie"
+
+    extra = [q for q in extract_quality(raw)[:2] if q.lower() not in title.lower()]
+    if extra:
+        title += " • " + " • ".join(extra)
+
+    label = f"{size} » {title}" if size else title
+    return label[:60]
+
+
+def build_buttons(results, query, offset, total, selected_quality="all", qualities=None):
+    q = safe_query(query)
+    sel = (selected_quality or "all").lower()
+    total_pages = max(1, -(-total // LIMIT))
+    current_page = offset // LIMIT + 1
+    rows = []
+
+    # ---- quality chips ----
+    if qualities:
+        chips = [btn(("✓ " if sel == "all" else "") + "All", f"quality|all|{q}",
+                     style=STYLE_ACTIVE if sel == "all" else STYLE_CONTROL)]
+        for qual in qualities:
+            on = sel == qual.lower()
+            chips.append(btn(("✓ " if on else "") + qual, f"quality|{qual}|{q}",
+                             style=STYLE_ACTIVE if on else STYLE_CONTROL))
+        for i in range(0, len(chips), 4):
+            rows.append(chips[i:i + 4])
+
+    # ---- send all ----
+    if results:
+        rows.append([btn(f"Send All ({len(results)}) Via PM",
+                         f"getall|{q}|{offset}|{sel.upper() if sel != 'all' else 'all'}",
+                         style=STYLE_CONTROL)])
+
+    # ---- files ----
     for movie in results:
+        rows.append([btn(movie_label(movie),
+                         f"get|{movie['message_id']}|{movie['channel_id']}",
+                         style=STYLE_FILE)])
 
-        text = (
-            movie.get("caption")
-            or movie.get("title")
-            or ""
-        ).lower()
+    # ---- pagination ----
+    if total_pages > 1:
+        qual_cb = sel.upper() if sel != "all" else "all"
+        nav = []
+        if current_page > 1:
+            nav.append(btn("« First", f"page|{q}|0|{qual_cb}", style=STYLE_NAV))
+            nav.append(btn("‹ Prev", f"page|{q}|{max(0, offset - LIMIT)}|{qual_cb}", style=STYLE_NAV))
+        if current_page < total_pages:
+            nav.append(btn("Next ›", f"page|{q}|{offset + LIMIT}|{qual_cb}", style=STYLE_NAV))
+            nav.append(btn("Last »", f"page|{q}|{(total_pages - 1) * LIMIT}|{qual_cb}", style=STYLE_NAV))
+        if nav:
+            rows.append(nav)
 
-        if selected_quality.lower() in text:
-            filtered.append(movie)
+        pages = []
+        for p in range(max(1, current_page - 2), min(total_pages, current_page + 2) + 1):
+            if p == current_page:
+                pages.append(btn(f"• {p} / {total_pages} •", "noop", style=STYLE_PAGE))
+            else:
+                pages.append(btn(str(p), f"page|{q}|{(p - 1) * LIMIT}|{qual_cb}"))
+        rows.append(pages)
 
-    return filtered
+    rows.append([btn("Close", "close", style=STYLE_NAV)])
+    return {"inline_keyboard": rows}
 
 
 # =========================================================
-# 🔥 PREMIUM BUTTON BUILDER — METFLIX PURPLE EDITION
+# 📤 SEND MOVIE
 # =========================================================
 
-# 🎨 QUALITY EMOJI MAP — Purple vibe with distinct active/inactive feel
-QUALITY_EMOJI = {
-    "480P":  {"active": "🟣 480P ✦", "inactive": "▫️ 480P"},
-    "540P":  {"active": "🟣 540P ✦", "inactive": "▫️ 540P"},
-    "576P":  {"active": "🟣 576P ✦", "inactive": "▫️ 576P"},
-    "720P":  {"active": "🟣 720P ✦", "inactive": "▫️ 720P"},
-    "1080P": {"active": "🟣 1080P ✦", "inactive": "▫️ 1080P"},
-    "2160P": {"active": "🟣 2160P ✦", "inactive": "▫️ 2160P"},
-    "4K":    {"active": "🟣 4K ✦",    "inactive": "▫️ 4K"},
-    "HEVC":  {"active": "🟣 HEVC ✦",  "inactive": "▫️ HEVC"},
-    "10BIT": {"active": "🟣 10BIT ✦", "inactive": "▫️ 10BIT"},
-}
+AAINIX_BRAND = "🍿 Powered By : Metflix"
 
-# 🎬 Movie button emojis — rotating for visual variety
-MOVIE_EMOJIS = ["🎬", "🎥", "📽️", "🍿", "🎞️", "🎦", "🌟", "💫", "⚡", "🔥"]
 
-def build_buttons(
-    results,
-    query,
-    offset,
-    total,
-    selected_quality="all"
-):
-    buttons = []
-    limit = 9
-    current_page = (offset // limit) + 1
-    total_pages = max(1, (total + limit - 1) // limit)
+def fetch_caption(channel_id, message_id):
+    """Look the caption up in all tables in parallel."""
+    def one(table):
+        try:
+            r = requests.get(
+                f"{SUPABASE_URL}/rest/v1/{table}", headers=HEADERS,
+                params={"select": "caption", "message_id": f"eq.{message_id}",
+                        "channel_id": f"eq.{channel_id}", "limit": 1},
+                timeout=5)
+            if r.status_code == 200:
+                rows = r.json()
+                if rows:
+                    return rows[0].get("caption") or ""
+        except Exception as e:
+            logger.error(f"Caption Fetch Error: {e}")
+        return None
 
-    # =====================================================
-    # 🎨 QUALITY FILTER ROW — Purple active, plain inactive
-    # =====================================================
+    with ThreadPoolExecutor(max_workers=len(ALL_TABLES)) as executor:
+        for cap in executor.map(one, ALL_TABLES):
+            if cap is not None:
+                return cap
+    return None
 
-    available_qualities = get_available_qualities(results)
-    quality_row = []
 
-    # ALL button
-    if selected_quality == "all":
-        all_text = "🟣 All ✦"    # Active — purple highlight
+def build_caption(raw_caption):
+    text = "📥 Download Movie"
+
+    if raw_caption:
+        t = raw_caption.replace("\r\n", "\n").replace("\r", "\n")
+        t = re.sub(r'filmy\s*men', 'Metflix', t, flags=re.IGNORECASE)
+        t = re.sub(r'https?://\S+', '', t)
+        t = re.sub(r'www\.\S+', '', t)
+        t = re.sub(r'@\w+', '', t)
+        t = re.sub(r'#\w+', '', t)
+        t = "\n".join(line.rstrip() for line in t.split("\n")).strip()
+        if len(t) >= 3:
+            text = t
+
+    # Telegram caption limit is 1024 chars — keep room for branding + promo
+    if len(text) > 800:
+        text = text[:797].rstrip() + "..."
+
+    if "Powered By : Metflix" not in text:
+        text += f"\n\n{AAINIX_BRAND}"
+
+    promo = (
+        f'\n\n🎯 <b>Confused ki aaj kya dekhein? AAINIX try karo!</b>\n'
+        f'Movie/series decide karna ab easy — bina spoilers, bina confusion.\n'
+        f'🌐 <a href="{SITE_URL}">aainix.com</a>'
+    )
+    return esc(text) + promo
+
+
+def send_movie_to_user(chat_id, channel_id, message_id):
+    """Returns True if the file reached the user."""
+    try:
+        final_caption = build_caption(fetch_caption(channel_id, message_id))
+
+        res = tg("copyMessage", chat_id=chat_id, from_chat_id=channel_id,
+                 message_id=message_id, caption=final_caption, parse_mode="HTML")
+        if res.get("ok"):
+            logger.info("Movie sent successfully")
+            return True
+
+        if res.get("error_code") in (403, 429):    # blocked / flood → retry is pointless
+            return False
+
+        # retry 1: copy with the original caption (our caption may have failed to parse)
+        res = tg("copyMessage", chat_id=chat_id, from_chat_id=channel_id, message_id=message_id)
+        if res.get("ok"):
+            return True
+
+        # last resort: at least send the text
+        return bool(send_message(chat_id, final_caption))
+
+    except Exception as e:
+        logger.error(f"Send movie error: {e}")
+        return False
+
+
+def send_many(target_chat, items, group_chat=None):
+    """Background worker for 'Send All' — never blocks the webhook."""
+    sent = 0
+    for channel_id, message_id in items:
+        if send_movie_to_user(target_chat, channel_id, message_id):
+            sent += 1
+        time.sleep(0.8)  # anti flood
+
+    if sent == 0:
+        if group_chat and BOT_USERNAME:
+            send_message(group_chat,
+                         "Files DM me nahi bhej paya. Pehle bot ko Start karo, phir dobara try karo.",
+                         {"inline_keyboard": [[btn("Start Bot", url=f"https://t.me/{BOT_USERNAME}?start=1",
+                                                   style=STYLE_CONTROL)]]})
+        else:
+            send_message(target_chat, "Files send nahi ho paayi. Thodi der baad try karo.")
+        return
+
+    send_message(target_chat, f"<b>{sent}</b> / {len(items)} files successfully sent.")
+
+
+# =========================================================
+# 🗃 INSERT (channel posts → DB)
+# =========================================================
+
+def insert_movie(title, message_id, caption, channel_id, file_id):
+    try:
+        clean_title_str = clean_title(title)
+        table = get_search_tables(clean_title_str)[0]
+
+        def clean_for_insert(caption_text):
+            if not caption_text:
+                return ""
+            caption_text = caption_text.replace("\r\n", "\n").replace("\r", "\n")
+            caption_text = re.sub(r'(?<!\w)@[\w_]+', '', caption_text)
+            caption_text = re.sub(r'https?://\S+', '', caption_text)
+            caption_text = re.sub(r'www\.\S+', '', caption_text)
+            caption_text = re.sub(r'(?<!\w)#\w+', '', caption_text)
+            lines = [line.rstrip() for line in caption_text.split("\n")]
+            return "\n".join(lines).strip()
+
+        clean_cap = clean_for_insert(caption)
+        cache_key = f"{channel_id}_{message_id}"
+
+        if cache_key in INSERTED_IDS:
+            logger.info(f"Skipped {table} (cache duplicate)")
+            return
+
+        res_check = requests.get(
+            f"{SUPABASE_URL}/rest/v1/{table}", headers=HEADERS,
+            params={"select": "message_id", "message_id": f"eq.{message_id}",
+                    "channel_id": f"eq.{channel_id}", "limit": 1},
+            timeout=5)
+
+        if res_check.status_code != 200:
+            logger.error(f"Check failed {table} - {res_check.text}")
+            return
+
+        if res_check.json():
+            INSERTED_IDS.add(cache_key)
+            logger.info(f"Skipped {table} (already exists)")
+            return
+
+        data = {
+            "title": clean_title_str,
+            "message_id": message_id,
+            "channel_id": channel_id,
+            "caption": clean_cap,
+            "file_id": file_id,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        res = requests.post(f"{SUPABASE_URL}/rest/v1/{table}", json=data, headers=HEADERS, timeout=5)
+
+        if res.status_code in [200, 201]:
+            INSERTED_IDS.add(cache_key)
+            logger.info(f"Inserted {table} → {message_id}")
+        else:
+            logger.error(f"Insert failed {table} → {res.text}")
+
+    except Exception as e:
+        logger.error(f"insert_movie fatal error: {e}")
+
+
+# =========================================================
+# 💬 MESSAGE HANDLERS
+# =========================================================
+
+def handle_start(chat_id, user, text):
+    user_id = user.get("id")
+    parts = text.split()
+
+    # deep link: /start get_<message_id>_<channel_id>
+    if len(parts) > 1 and parts[1].startswith("get_"):
+        try:
+            mid, cid = parts[1][4:].split("_", 1)
+            message_id, channel_id = int(mid), int(cid)
+        except Exception:
+            send_message(chat_id, "Invalid link.")
+            return
+
+        if check_access(chat_id, user_id):
+            send_movie_to_user(chat_id, channel_id, message_id)
+        return
+
+    name = esc(user.get("first_name", "User"))
+    welcome = (
+        f"<b>Welcome {name}!</b>\n\n"
+        "Latest movies & series yahan milengi.\n"
+        "Bas movie ka naam type karo, result turant paao.\n\n"
+        "<i>Fast Search  •  Instant Access  •  Private Delivery</i>\n\n"
+        "Example: <code>Pushpa</code>, <code>KGF</code>, <code>Animal</code>"
+    )
+
+    not_joined = get_not_joined_chats(user_id)
+    if not_joined:
+        welcome += "\n\nStart karne se pehle neeche diye channels join kar lo."
+        send_message(chat_id, welcome, join_buttons(user_id, not_joined))
     else:
-        all_text = "▫️ All"       # Inactive — plain
+        send_message(chat_id, welcome)
 
-    quality_row.append({
-        "text": all_text,
-        "callback_data": f"quality|all|{query}"
-    })
 
-    for quality in available_qualities:
-        q_upper = quality.upper()
-        if selected_quality.lower() == quality.lower():
-            # Active — purple dot + checkmark star
-            btn_text = QUALITY_EMOJI.get(q_upper, {}).get("active", f"🟣 {quality} ✦")
+def handle_search(chat_id, text):
+    query = safe_query(text)
+    if not query:
+        return
+
+    page, total, qualities = get_view(query, 0, "all")
+
+    if page:
+        markup = build_buttons(page, query, 0, total, "all", qualities)
+        tmdb = get_tmdb_data(text)
+
+        msg_id = None
+        if tmdb and tmdb.get("poster"):
+            msg_id = send_photo(chat_id, tmdb["poster"], result_caption(tmdb, total), markup)
+
+        if not msg_id:   # no poster, or Telegram rejected it
+            msg_id = send_message(
+                chat_id,
+                f"Results for <b>{esc(query)}</b>\n<b>{total}</b> files found. Select your file:",
+                markup)
+
+        autodelete_in_groups(chat_id, msg_id)
+        return
+
+    # ---- nothing found ----
+    sug = fuzzy(text)
+
+    if sug:
+        msg_id = send_message(
+            chat_id,
+            "<b>Not found</b>\n\nDid you mean:\n" + "\n".join(f"• {esc(s)}" for s in sug))
+    else:
+        msg_id = send_message(
+            chat_id,
+            "<b>No Results Found</b>\n\n"
+            f"You searched: <code>{esc(text[:100])}</code>\n\n"
+            "Spelling check karo ya neeche se request submit karo.",
+            {"inline_keyboard": [
+                [btn("Search Again", switch="", style="primary")],
+                [btn("Request Movie", switch="/request ", style=STYLE_CONTROL)],
+            ]})
+
+    autodelete_in_groups(chat_id, msg_id)
+
+
+def handle_message(msg):
+    chat_id = msg["chat"]["id"]
+    user = msg.get("from") or {}
+    text = (msg.get("text") or "").strip()
+
+    if not text or user.get("is_bot"):
+        return
+
+    if text.startswith("/start"):
+        handle_start(chat_id, user, text)
+        return
+
+    handle_search(chat_id, text)
+
+
+# =========================================================
+# 🎛 CALLBACK HANDLER
+# =========================================================
+
+def handle_callback(q):
+    state = {"answered": False}
+
+    def ans(text=None, alert=False):
+        """Answer the button press exactly once (stops the loading spinner)."""
+        if state["answered"]:
+            return
+        state["answered"] = True
+        payload = {"callback_query_id": q["id"]}
+        if text:
+            payload["text"] = text
+            payload["show_alert"] = "true" if alert else "false"
+        tg("answerCallbackQuery", timeout=5, **payload)
+
+    data = q.get("data") or ""
+    user_id = q["from"]["id"]
+    msg = q.get("message")
+
+    if not msg:
+        ans()
+        return
+
+    chat_id = msg["chat"]["id"]
+    message_id = msg["message_id"]
+    in_group = str(chat_id).startswith("-")
+
+    try:
+        # ---------- noop ----------
+        if data == "noop":
+            ans()
+
+        # ---------- close ----------
+        elif data == "close":
+            ans()
+            tg("deleteMessage", chat_id=chat_id, message_id=message_id)
+
+        # ---------- quality filter ----------
+        elif data.startswith("quality|"):
+            _, quality, query = data.split("|", 2)
+            page, total, qualities = get_view(query, 0, quality)
+
+            if not total:
+                ans(f"No {quality} files found", alert=True)
+                return
+
+            ans()
+            edit_markup(chat_id, message_id,
+                        build_buttons(page, query, 0, total, quality, qualities))
+
+        # ---------- pagination ----------
+        elif data.startswith("page|"):
+            parts = data.split("|")
+            query, offset = parts[1], int(parts[2])
+            quality = parts[3] if len(parts) > 3 else "all"
+
+            page, total, qualities = get_view(query, offset, quality)
+
+            if not page:
+                ans("No more files found", alert=True)
+                return
+
+            ans()
+            edit_markup(chat_id, message_id,
+                        build_buttons(page, query, offset, total, quality, qualities))
+
+        # ---------- verify ----------
+        elif data == "verify":
+            if not get_not_joined_chats(user_id):
+                ans("Verified! Ab movie select karo.", alert=True)
+            else:
+                ans("Abhi tak join nahi kiya. Pehle channel join karo.", alert=True)
+
+        # ---------- single movie ----------
+        elif data.startswith("get|"):
+            _, mid, cid = data.split("|")
+            ans()
+
+            if not check_access(chat_id, user_id):
+                return
+
+            if in_group:   # group → deep link to DM
+                name = esc(q["from"].get("first_name", "User"))
+                mention = f"<a href='tg://user?id={user_id}'>{name}</a>"
+                send_message(
+                    chat_id,
+                    f"{mention}, neeche button dabao — movie DM me open hogi.",
+                    {"inline_keyboard": [[btn("Get Movie",
+                                              url=f"https://t.me/{BOT_USERNAME}?start=get_{mid}_{cid}",
+                                              style=STYLE_CONTROL)]]})
+                return
+
+            send_movie_to_user(chat_id, int(cid), int(mid))
+
+        # ---------- send all ----------
+        elif data.startswith("getall|"):
+            parts = data.split("|")
+            query, offset = parts[1], int(parts[2])
+            quality = parts[3] if len(parts) > 3 else "all"
+
+            page, _total, _q = get_view(query, offset, quality)
+
+            if not page:
+                ans("No files found", alert=True)
+                return
+
+            ans()
+
+            if not check_access(chat_id, user_id):
+                return
+
+            if in_group:
+                send_message(chat_id, "Files aapke DM me bhej raha hu...")
+
+            target = user_id if in_group else chat_id
+            items = [(m["channel_id"], m["message_id"]) for m in page]
+
+            threading.Thread(target=send_many,
+                             args=(target, items, chat_id if in_group else None),
+                             daemon=True).start()
+
         else:
-            # Inactive — small square, clean look
-            btn_text = QUALITY_EMOJI.get(q_upper, {}).get("inactive", f"▫️ {quality}")
+            ans()
 
-        quality_row.append({
-            "text": btn_text,
-            "callback_data": f"quality|{quality}|{query}"
-        })
+    except Exception as e:
+        logger.error(f"Callback error ({data}): {e}")
+        ans()
 
-    # Max 4 per row
-    for i in range(0, len(quality_row), 4):
-        buttons.append(quality_row[i:i + 4])
 
-    # =====================================================
-    # 📨 SEND ALL BUTTON — Full width, premium look
-    # =====================================================
+# =========================================================
+# 📢 CHANNEL POST (storage → DB)
+# =========================================================
 
-    buttons.append([
-        {
-            "text": "╔══ 📨 Send All Files to DM ══╗",
-            "callback_data": f"getall|{query}|{offset}|{selected_quality}"
-        }
-    ])
+def handle_channel_post(msg):
+    chat_id = msg["chat"]["id"]
 
-    # =====================================================
-    # 🎬 MOVIE BUTTONS — Rotating emoji, clean title
-    # =====================================================
+    if chat_id not in STORAGE_CHANNELS:
+        return
 
-    for idx, movie in enumerate(results):
+    caption = msg.get("caption") or msg.get("text") or ""
 
-        raw_caption = (
-            movie.get("caption")
-            or movie.get("title")
-            or "Movie"
-        )
+    file_id = None
+    if "video" in msg:
+        file_id = msg["video"]["file_id"]
+    elif "document" in msg:
+        file_id = msg["document"]["file_id"]
+    elif "photo" in msg:
+        file_id = msg["photo"][-1]["file_id"]
 
-        clean_caption = clean_movie_title(raw_caption)
-        qualities = extract_quality(raw_caption)
+    if caption and file_id:
+        insert_movie(caption.split("\n")[0], msg["message_id"], caption, chat_id, file_id)
 
-        # Quality badge — short & clean
-        if qualities:
-            quality_badge = " · ".join(qualities[:2])
-            short_title = clean_caption[:38]
-            button_text = f"{MOVIE_EMOJIS[idx % len(MOVIE_EMOJIS)]} {short_title}  [{quality_badge}]"
-        else:
-            short_title = clean_caption[:48]
-            button_text = f"{MOVIE_EMOJIS[idx % len(MOVIE_EMOJIS)]} {short_title}"
 
-        button_text = button_text[:64]
+# =========================================================
+# 🌐 WEBHOOK
+# =========================================================
 
-        buttons.append([
-            {
-                "text": button_text,
-                "callback_data": (
-                    f"get|"
-                    f"{movie['message_id']}|"
-                    f"{movie['channel_id']}"
-                )
-            }
-        ])
-
-    # =====================================================
-    # 📄 PAGE INFO — Center display
-    # =====================================================
-
-    buttons.append([
-        {
-            "text": f"━━━  📄 Page {current_page} / {total_pages}  ━━━",
-            "callback_data": "noop"
-        }
-    ])
-
-    # =====================================================
-    # ⏮ NAVIGATION ROW — Clean arrows
-    # =====================================================
-
-    nav_row = []
-
-    if current_page > 1:
-        nav_row.append({
-            "text": "⏮ First",
-            "callback_data": f"page|{query}|0|{selected_quality}"
-        })
-
-    if offset > 0:
-        prev_offset = max(0, offset - limit)
-        nav_row.append({
-            "text": "◀️ Prev",
-            "callback_data": f"page|{query}|{prev_offset}|{selected_quality}"
-        })
-
-    if offset + limit < total:
-        next_offset = offset + limit
-        nav_row.append({
-            "text": "Next ▶️",
-            "callback_data": f"page|{query}|{next_offset}|{selected_quality}"
-        })
-
-    if current_page < total_pages:
-        last_offset = (total_pages - 1) * limit
-        nav_row.append({
-            "text": "Last ⏭",
-            "callback_data": f"page|{query}|{last_offset}|{selected_quality}"
-        })
-
-    if nav_row:
-        buttons.append(nav_row)
-
-    # =====================================================
-    # 🔢 PAGE NUMBER BUTTONS — Current page = purple dot
-    # =====================================================
-
-    page_row = []
-    start_page = max(1, current_page - 2)
-    end_page = min(total_pages, current_page + 2)
-
-    for page in range(start_page, end_page + 1):
-        page_offset = (page - 1) * limit
-        if page == current_page:
-            page_row.append({
-                "text": f"🟣 {page} 🟣",   # Active page — purple both sides
-                "callback_data": "noop"
-            })
-        else:
-            page_row.append({
-                "text": str(page),
-                "callback_data": f"page|{query}|{page_offset}|{selected_quality}"
-            })
-
-    if page_row:
-        buttons.append(page_row)
-
-    return {"inline_keyboard": buttons}
-
-def build_movie_overview(movie):
-    """
-    Build colorful movie overview for Telegram caption
-    movie = {
-        'title': 'Bambai Meri Jaan',
-        'release_date': '14 Sep 2023',
-        'genre': 'Action, Crime',
-        'rating': '7.5 (4,450)'
-    }
-    """
-    title = movie.get("title", "Unk nown")
-    release = movie.get("release_date", "Unknown")
-    genre = movie.get("genre", "Unknown")
-    rating = movie.get("rating", "N/A")
-
-    caption = f"""
-🎬 <b>{title}</b>
-📅 <i>Released On:</i> {release}
-🎭 <i>Genre:</i> {genre}
-⭐ <i>Rating:</i> {rating}
-
-📥 <b>Download via:</b> @Metflix_Official_Movies
-"""
-
-    return caption.strip()
-    
-# ----------------- WEBHOOK FIXED ----------------
 @app.route("/webhook", methods=["POST"])
 def webhook():
-    update = request.get_json()
+    update = request.get_json(silent=True) or {}
+
+    try:
+        if "message" in update:
+            handle_message(update["message"])
+        elif "callback_query" in update:
+            handle_callback(update["callback_query"])
+        elif "channel_post" in update:
+            handle_channel_post(update["channel_post"])
+    except Exception:
+        # always return 200 so Telegram doesn't retry the same update forever
+        logger.exception("Webhook error")
 
-    # -------- MESSAGE --------
-    if "message" in update:
-        msg = update["message"]
-        chat_id = msg["chat"]["id"]
-        text = msg.get("text", "")
-
-        # 🔥 START MESSAGE + DEEP LINK HANDLE
-        if text.startswith("/start"):
-            user_name = msg["from"].get("first_name", "User")
-
-            # 🔥 HANDLE DEEP LINK PAYLOAD
-            if len(text.split()) > 1:
-                payload = text.split()[1]
-                user_id = msg["from"]["id"]
-
-                if payload.startswith("get_"):
-                    try:
-                        data = payload.replace("get_", "").split("_")
-
-                        message_id = int(data[0])
-                        channel_id = int(data[1])
-
-                    except:
-                        send_message(chat_id, "❌ Invalid link")
-                        return {"ok": True}
-
-                    # 🔥 AUTO VERIFY SYSTEM
-                    not_joined = get_not_joined_chats(user_id)
-
-                    if not not_joined:
-                        # ✅ already joined → direct send
-                        send_movie_to_user(chat_id, channel_id, message_id)
-                    else:
-                        # ❌ not joined → show ACCESS LOCKED UI
-
-                        caption = """🔒 ACCESS LOCKED
-
-━━━━━━━━━━━━━━━━━━━
-
-You need to join our official channel
-to unlock all movies and series.
-
-✅ Join our channel
-✅ Come back and verify
-✅ Enjoy unlimited movies & series
-
-━━━━━━━━━━━━━━━━━━━
-
-🎁 Join now and get access to exclusive
-content only for our members. 👇"""
-
-                        buttons = {
-                            "inline_keyboard": [
-                                [
-                                    {
-                                        "text": "📢 JOIN CHANNEL",
-                                        "url": f"https://t.me/{FORCE_CHANNEL_USERNAME}"
-                                    }
-                                ],
-                                [
-                                    {
-                                        "text": "🔓 UNLOCK ACCESS",
-                                        "callback_data": "verify"
-                                    }
-                                ]
-                            ]
-                        }
-
-                        send_message(chat_id, caption, buttons)
-
-                    return {"ok": True}
-
-            # 🔥 NORMAL START
-            
-            welcome_text = f"""👋 Welcome {user_name}!
-
-🎬 Yahan aapko milengi latest movies & series.
-
-🔍 Simply movie ka naam type karo aur result pao instantly.
-
-⚡ Fast Search | 📥 Instant Access | 🔒 Private Delivery
-
-👇 Start karne se pehle channels join kar lo:
-
-💡 Example: Pushpa, KGF, Animal"""
-
-            if is_joined(msg["from"]["id"]):
-                send_message(chat_id, welcome_text)
-            else:
-                send_message(chat_id, welcome_text, join_buttons(user_id))
-
-            return {"ok": True}
-
-        # 🔍 SEARCH (NO JOIN CHECK HERE)
-        results, total = search_movies(text, 0)
-
-        if results:
-            tmdb = get_tmdb_data(text)
-
-            if tmdb and tmdb["poster"]:
-                caption = f"""🎬 <b>{tmdb['title']}</b> ({tmdb['year']})
-
-⭐ Rating: {tmdb['rating']}/10
-
-📝 {tmdb['overview'][:120]}...
-
-👇 Select your movie:"""
-
-                # 🔹 Build buttons with embedded caption (fast delivery)
-                for m in results:
-                    if m.get("caption"):
-                        m["caption_encoded"] = m["caption"].replace("_", "||")  # simple encoding for deep link
-
-                msg_id = send_photo(
-                    chat_id,
-                    tmdb["poster"],
-                    caption,
-                    build_buttons(results, text, 0, total)
-                )
-
-                if msg_id and str(chat_id).startswith("-100"):
-                    delete_message_later(chat_id, msg_id, 180)
-
-            else:
-                msg_id = send_message(
-                    chat_id,
-                    "🎬 Select movie:",
-                    build_buttons(results, text, 0, total)
-                )
-
-                if msg_id and str(chat_id).startswith("-100"):
-                    delete_message_later(chat_id, msg_id, 180)
-
-        else:
-            sug = fuzzy(text)
-
-            if sug:
-                msg_id = send_message(
-                    chat_id,
-                    "❌ Not found\n\nDid you mean:\n" + "\n".join(sug)
-                )
-
-                if msg_id and str(chat_id).startswith("-100"):
-                    delete_message_later(chat_id, msg_id, 180)
-            else:
-                not_found_text = f"""├⸻⸻⸻⸻⸻⸻
-├ 👻 404 — No Results Found
-├⸻⸻⸻⸻⸻⸻
-├ 🔍 You searched: {text}
-├⸻⸻⸻⸻⸻⸻
-├ Check spelling or try again.
-├ Or submit a request below.
-├⸻⸻⸻⸻⸻⸻"""
-
-                buttons = {
-                    "inline_keyboard": [
-                        [{"text": "🔍 Search Again", "switch_inline_query_current_chat": ""}],
-                        [{"text": "📩 Request Movie", "switch_inline_query_current_chat": "/request "}]
-                    ]
-                }
-
-                msg_id = send_message(chat_id, not_found_text, buttons)
-
-                if msg_id and str(chat_id).startswith("-100"):
-                    delete_message_later(chat_id, msg_id, 180)
-
-        return {"ok": True}
-
-    # -------- CALLBACK --------
-    if "callback_query" in update:
-        q = update["callback_query"]
-        chat_id = q["message"]["chat"]["id"]
-        user_id = q["from"]["id"]
-        data = q["data"]
-
-        # =========================================================
-        # 🎞 QUALITY FILTER
-        # =========================================================
-
-        if data.startswith("quality|"):
-
-            _, quality, query = data.split("|")
-
-            results, total = search_movies(query, 0)
-
-            filtered = filter_results_by_quality(
-                results,
-                quality
-            )
-
-            total_filtered = len(filtered)
-
-            if not filtered:
-
-                send_message(
-                    chat_id,
-                    f"❌ No {quality} files found"
-                )
-
-                return {"ok": True}
-
-            requests.post(
-                f"{API_URL}/editMessageReplyMarkup",
-                data={
-                    "chat_id": chat_id,
-                    "message_id": q["message"]["message_id"],
-                    "reply_markup": json.dumps(
-                        build_buttons(
-                            filtered,
-                            query,
-                            0,
-                            total_filtered,
-                            quality
-                        )
-                    )
-                }
-            )
-
-            return {"ok": True}
-
-        # =========================================================
-        # ✅ VERIFY
-        # =========================================================
-
-        if data == "verify":
-
-            if is_joined(user_id):
-
-                send_message(
-                    chat_id,
-                    "✅ Verified! Ab movie select karo 🎬"
-                )
-
-            else:
-
-                send_message(
-                    chat_id,
-                    "❌ Join nahi kiya abhi",
-                    join_buttons(user_id)
-                )
-
-            return {"ok": True}
-
-        # =========================================================
-        # 🎬 MOVIE (PRIVATE ONLY + DEEP LINK)
-        # =========================================================
-        
-        if data.startswith("get|"):
-            _, message_id, channel_id = data.split("|")
-            message_id = int(message_id)
-            channel_id = int(channel_id)
-
-            if not is_joined(user_id):
-
-                caption = """🔒 ACCESS LOCKED
-
-━━━━━━━━━━━━━━━━━━━
-
-You need to join our official channel
-to unlock all movies and series.
-
-✅ Join our channel
-✅ Come back and verify
-✅ Enjoy unlimited movies & series
-
-━━━━━━━━━━━━━━━━━━━
-
-🎁 Join now and get access to exclusive
-content only for our members. 👇"""
-
-                buttons = {
-                    "inline_keyboard": [
-                        [
-                            {
-                                "text": "📢 JOIN CHANNEL",
-                                "url": f"https://t.me/{FORCE_CHANNEL_USERNAME}"
-                            }
-                        ],
-                        [
-                            {
-                                "text": "🔓 UNLOCK ACCESS",
-                                "callback_data": "verify"
-                            }
-                        ]
-                    ]
-                }
-
-                send_message(chat_id, caption, buttons)
-                return {"ok": True}
-
-            # 🔥 GROUP → REDIRECT TO DM
-            if str(chat_id).startswith("-"):
-                deep_link = f"https://t.me/{BOT_USERNAME}?start=get_{message_id}_{channel_id}"
-
-                user_name = q["from"].get("first_name", "User")
-                mention = f"<a href='tg://user?id={user_id}'>{user_name}</a>"
-
-                buttons = {
-                    "inline_keyboard": [
-                        [
-                            {
-                                "text": "🎬 Get Movie",
-                                "url": deep_link
-                            }
-                        ]
-                    ]
-                }
-
-                requests.post(f"{API_URL}/sendMessage", json={
-                    "chat_id": chat_id,
-                    "text": f"{mention} 🚀 Click below — movie direct DM me open hogi",
-                    "reply_markup": json.dumps(buttons),
-                    "parse_mode": "HTML"
-                })
-
-                return {"ok": True}
-
-            # ✅ PRIVATE CHAT → DIRECT SEND
-            send_movie_to_user(chat_id, channel_id, message_id)
-            return {"ok": True}
-
-        # =========================================================
-        # 📦 GET ALL
-        # =========================================================
-
-        if data.startswith("getall|"):
-
-            parts = data.split("|")
-
-            query = parts[1]
-            offset = int(parts[2])
-
-            selected_quality = "all"
-
-            if len(parts) > 3:
-                selected_quality = parts[3]
-
-            # 🔍 search results
-            results, total = search_movies(query, offset)
-
-            # 🎞 quality filter
-            results = filter_results_by_quality(
-                results,
-                selected_quality
-            )
-
-            if not results:
-
-                send_message(
-                    chat_id,
-                    "❌ No files found"
-                )
-
-                return {"ok": True}
-
-            # 🔒 JOIN CHECK
-            if not is_joined(user_id):
-
-                caption = """🔒 ACCESS LOCKED
-
-━━━━━━━━━━━━━━━━━━━
-
-You need to join our official channel
-to unlock all movies and series.
-
-✅ Join our channel
-✅ Come back and verify
-✅ Enjoy unlimited movies & series
-
-━━━━━━━━━━━━━━━━━━━
-
-🎁 Join now and get access to exclusive
-content only for our members. 👇"""
-
-                buttons = {
-                    "inline_keyboard": [
-                        [
-                            {
-                                "text": "📢 JOIN CHANNEL",
-                                "url": f"https://t.me/{FORCE_CHANNEL_USERNAME}"
-                            }
-                        ],
-                        [
-                            {
-                                "text": "🔓 UNLOCK ACCESS",
-                                "callback_data": "verify"
-                            }
-                        ]
-                    ]
-                }
-
-                send_message(
-                    chat_id,
-                    caption,
-                    buttons
-                )
-
-                return {"ok": True}
-
-            # 📩 target chat
-            if str(chat_id).startswith("-"):
-
-                send_message(
-                    chat_id,
-                    "📦 Files are being sent in your DM..."
-                )
-
-                target_chat = user_id
-
-            else:
-
-                target_chat = chat_id
-
-            sent = 0
-
-            # 📦 send all files
-            for movie in results:
-
-                try:
-
-                    send_movie_to_user(
-                        target_chat,
-                        movie["channel_id"],
-                        movie["message_id"]
-                    )
-
-                    sent += 1
-
-                    # ⚡ anti flood
-                    time.sleep(0.8)
-
-                except Exception as e:
-
-                    logger.error(
-                        f"GetAll Error: {e}"
-                    )
-
-            # ✅ success message
-            send_message(
-                target_chat,
-                f"✅ Sent {sent} files successfully 🎉"
-            )
-
-            return {"ok": True}
-
-        # =========================================================
-        # 📄 PAGINATION
-        # =========================================================
-
-        if data.startswith("page|"):
-
-            parts = data.split("|")
-
-            query = parts[1]
-            offset = int(parts[2])
-
-            selected_quality = "all"
-
-            if len(parts) > 3:
-                selected_quality = parts[3]
-
-            # 🔥 GET FULL RESULT FOR TOTAL COUNT
-            full_results, full_total = search_movies(query, 0, 999)
-
-            # 🎞 APPLY QUALITY FILTER
-            filtered_results = filter_results_by_quality(
-                full_results,
-                selected_quality
-            )
-
-            total = len(filtered_results)
-
-            # 🔥 CURRENT PAGE SLICE
-            limit = 9
-
-            results = filtered_results[
-                offset: offset + limit
-            ]
-
-            # ❌ NO RESULTS
-            if not results:
-
-                send_message(
-                    chat_id,
-                    "❌ No more files found"
-                )
-
-                return {"ok": True}
-
-            # 🔥 EDIT SAME MESSAGE
-            requests.post(
-                f"{API_URL}/editMessageReplyMarkup",
-                data={
-                    "chat_id": chat_id,
-                    "message_id": q["message"]["message_id"],
-                    "reply_markup": json.dumps(
-                        build_buttons(
-                            results,
-                            query,
-                            offset,
-                            total,
-                            selected_quality
-                        )
-                    )
-                }
-            )
-
-            return {"ok": True}
-
-    if "channel_post" in update:
-        msg = update["channel_post"]
-        chat_id = msg["chat"]["id"]
-
-        if chat_id in STORAGE_CHANNELS:
-            caption = msg.get("caption") or msg.get("text") or ""
-
-            # 🔥 GET FILE_ID (photo / video / document)
-            file_id = None
-
-            if "video" in msg:
-                file_id = msg["video"]["file_id"]
-            elif "document" in msg:
-                file_id = msg["document"]["file_id"]
-            elif "photo" in msg:
-                file_id = msg["photo"][-1]["file_id"]  # highest quality
-
-            if caption and file_id:
-                title = caption.split("\n")[0]
-
-                insert_movie(
-                    title,
-                    msg["message_id"],
-                    caption,
-                    chat_id,
-                    file_id   # 🔥 ADD THIS
-                )
-
-        return {"ok": True}
-
-    # 🔥 fallback
     return {"ok": True}
+
 
 # ---------------- HEALTH CHECK ----------------
 @app.route("/")
 def home():
     return "BOT RUNNING"
 
+
 # ---------------- START APP ----------------
 if __name__ == "__main__":
-    # Port from environment or default 10000
     port = int(os.environ.get("PORT", 10000))
-    # Run Flask app on all interfaces
     app.run(host="0.0.0.0", port=port)

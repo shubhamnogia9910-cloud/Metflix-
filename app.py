@@ -1,10 +1,12 @@
 """
-Metflix Bot  —  PHASE 1
+Metflix Bot  —  PHASE 2
 -----------------------
-✔ Colourful inline buttons (Bot API 9.4 `style`: primary / success / danger)
-✔ Clean premium layout, size + quality labels on file buttons
-✔ answerCallbackQuery everywhere (no more stuck loading spinner)
-✔ Dead code removed, bugs fixed (see notes in the delivery message)
+✔ Language filter + Quality filter (chips, combinable, tap again to clear)
+✔ Sort: Best Match / Biggest / Smallest / Best Quality
+✔ Smart query:  "Jailer 2 1080p Hindi"  → search "Jailer 2" with filters pre-applied
+✔ Smart groups: ignores chatter, cooldown, /search + @mention, replies to the
+  user's message, forum-topic support, only the requester can press buttons
+✔ Compact callback format that survives Render restarts (no in-memory sessions)
 
 Env vars: BOT_TOKEN, BOT_USERNAME, SITE_URL, STORAGE_CHANNELS,
           FORCE_CHANNEL_IDS, FORCE_GROUP_IDS, FORCE_CHANNEL_USERNAME,
@@ -59,16 +61,21 @@ ALL_TABLES = [
 ]
 
 # ---------------- SETTINGS ----------------
-LIMIT = 9            # files per page
-FETCH_CAP = 300      # max rows fetched per table per search
-CACHE_TTL = 600      # seconds
-CACHE_MAX = 200      # max cached searches (Render free = small RAM)
+LIMIT = 9              # files per page
+FETCH_CAP = 300        # max rows fetched per table per search
+CACHE_TTL = 600        # seconds
+CACHE_MAX = 200        # max cached searches (Render free = small RAM)
+
+GROUP_COOLDOWN = 4     # seconds between searches per user in groups
+GROUP_MAX_WORDS = 8    # longer group messages are treated as chatter
+GROUP_MAX_CHARS = 60
+ANON_ADMIN_ID = 1087968824   # Telegram's "GroupAnonymousBot" (admins posting anonymously)
 
 # 🎨 Button colours — change a colour here and it updates everywhere.
 # Valid values: "primary" (blue), "success" (green), "danger" (red), None (default)
 STYLE_FILE = "primary"      # movie / file buttons
-STYLE_CONTROL = "success"   # Send All, quality chips, Verify
-STYLE_ACTIVE = "primary"    # currently selected quality chip
+STYLE_CONTROL = "success"   # Send All, filter chips, sort, Verify
+STYLE_ACTIVE = "primary"    # currently selected filter chip
 STYLE_NAV = "danger"        # First / Prev / Next / Last / Close
 STYLE_PAGE = "success"      # current page number
 
@@ -80,6 +87,7 @@ app = Flask(__name__)
 CACHE = {}          # query -> (timestamp, [results])
 CHAT_INFO = {}      # chat_id -> {"title":..., "username":...}
 INSERTED_IDS = set()
+LAST_SEARCH = {}    # user_id -> timestamp (group cooldown)
 
 
 # =========================================================
@@ -117,18 +125,27 @@ def btn(text, cb=None, url=None, switch=None, style=None):
     return b
 
 
-def send_message(chat_id, text, buttons=None):
-    data = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+def _decorate(data, buttons, reply_to, thread):
     if buttons and buttons.get("inline_keyboard"):
         data["reply_markup"] = json.dumps(buttons)
+    if reply_to:
+        data["reply_parameters"] = json.dumps(
+            {"message_id": reply_to, "allow_sending_without_reply": True})
+    if thread:
+        data["message_thread_id"] = thread
+    return data
+
+
+def send_message(chat_id, text, buttons=None, reply_to=None, thread=None):
+    data = _decorate({"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
+                     buttons, reply_to, thread)
     res = tg("sendMessage", **data)
     return res["result"]["message_id"] if res.get("ok") else None
 
 
-def send_photo(chat_id, photo, caption, buttons=None):
-    data = {"chat_id": chat_id, "photo": photo, "caption": caption, "parse_mode": "HTML"}
-    if buttons and buttons.get("inline_keyboard"):
-        data["reply_markup"] = json.dumps(buttons)
+def send_photo(chat_id, photo, caption, buttons=None, reply_to=None, thread=None):
+    data = _decorate({"chat_id": chat_id, "photo": photo, "caption": caption,
+                      "parse_mode": "HTML"}, buttons, reply_to, thread)
     res = tg("sendPhoto", **data)
     return res["result"]["message_id"] if res.get("ok") else None
 
@@ -146,9 +163,21 @@ def delete_message_later(chat_id, message_id, delay=180):
     threading.Thread(target=_delete, daemon=True).start()
 
 
-def autodelete_in_groups(chat_id, msg_id):
-    if msg_id and str(chat_id).startswith("-100"):
+def autodelete_in_groups(chat_id, msg_id, in_group):
+    if msg_id and in_group:
         delete_message_later(chat_id, msg_id, 180)
+
+
+def is_group_chat(chat):
+    ctype = chat.get("type")
+    if ctype:
+        return ctype in ("group", "supergroup")
+    return str(chat.get("id", "")).startswith("-")
+
+
+def thread_of(msg):
+    """Forum-topic id, only when the message really belongs to a topic."""
+    return msg.get("message_thread_id") if msg.get("is_topic_message") else None
 
 
 # =========================================================
@@ -166,10 +195,10 @@ def clean_title(text):
     return text.title()
 
 
-def safe_query(text, max_bytes=44):
+def safe_query(text, max_bytes=48):
     """
-    Normalise the user's query so it can safely travel inside callback_data
-    (Telegram limit = 64 bytes). Removes '|' (our separator) and trims length.
+    Normalise the query so it fits inside callback_data (Telegram limit = 64 bytes).
+    Removes '|' (our separator) and trims length.
     """
     q = re.sub(r'[|\s]+', ' ', text or '').strip()
     raw = q.encode("utf-8")
@@ -280,12 +309,13 @@ LOCKED_TEXT = (
 )
 
 
-def check_access(chat_id, user_id):
+def check_access(chat_id, user_id, reply_to=None, thread=None):
     """True if the user joined everything. Otherwise shows the locked screen."""
     not_joined = get_not_joined_chats(user_id)
     if not not_joined:
         return True
-    send_message(chat_id, LOCKED_TEXT, join_buttons(user_id, not_joined))
+    send_message(chat_id, LOCKED_TEXT, join_buttons(user_id, not_joined),
+                 reply_to=reply_to, thread=thread)
     return False
 
 
@@ -322,7 +352,7 @@ def get_tmdb_data(query):
         return None
 
 
-def result_caption(tmdb, total):
+def result_caption(tmdb, note=None):
     year = f" ({esc(tmdb['year'])})" if tmdb.get("year") else ""
     try:
         rating = f"{float(tmdb['rating']):.1f}"
@@ -336,7 +366,10 @@ def result_caption(tmdb, total):
         short = overview[:140].rstrip() + ("..." if len(overview) > 140 else "")
         caption += f"\n\n<blockquote>{esc(short)}</blockquote>"
 
-    caption += f"\n\n<b>{total}</b> files found. Select your file:"
+    if note:
+        caption += f"\n\n<i>{esc(note)}</i>"
+
+    caption += "\n\nSelect your file:"
     return caption
 
 
@@ -411,15 +444,6 @@ def get_all_results(query):
     return unique
 
 
-def search_movies(query, offset=0, limit=LIMIT):
-    try:
-        data = get_all_results(query)
-        return data[offset: offset + limit], len(data)
-    except Exception as e:
-        logger.error(f"Search Error: {e}")
-        return [], 0
-
-
 def fuzzy(query):
     try:
         clean_query = clean_title(query).lower()
@@ -450,12 +474,31 @@ def fuzzy(query):
 
 
 # =========================================================
-# 🎞 QUALITY / SIZE / FILTERS
+# 🎞 QUALITY / LANGUAGE / SIZE / SORT
 # =========================================================
 
 QUALITY_ORDER = ["480P", "720P", "1080P", "2160P", "4K", "HEVC", "10BIT"]
+QUALITY_RANK = {"480P": 1, "720P": 2, "1080P": 3, "2160P": 4, "4K": 4, "HEVC": 0, "10BIT": 0}
 QUALITY_RE = re.compile(r'(?<![a-z0-9])(480p|720p|1080p|2160p|4k|hevc|10bit)(?![a-z0-9])', re.I)
 SIZE_RE = re.compile(r'(\d+(?:\.\d+)?)\s*(GB|MB)', re.I)
+
+LANGS = ["Hindi", "English", "Telugu", "Tamil", "Malayalam", "Kannada", "Bengali",
+         "Punjabi", "Marathi", "Gujarati", "Dual Audio", "Multi Audio"]
+_LANG_PATTERNS = {
+    "Bengali": r"bengali|bangla",
+    "Dual Audio": r"dual[\s\-_.]*audio",
+    "Multi Audio": r"multi[\s\-_.]*audio",
+}
+LANG_RE = {
+    name: re.compile(r'(?<![a-z])(?:%s)(?![a-z])' % _LANG_PATTERNS.get(name, name.lower()), re.I)
+    for name in LANGS
+}
+
+SORTS = ["b", "l", "s", "q"]
+SORT_LABEL = {"b": "Best Match", "l": "Biggest", "s": "Smallest", "q": "Best Quality"}
+
+B36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+DEFAULT_STATE = (None, None, "b")     # (quality, language, sort)
 
 
 def extract_quality(text):
@@ -463,9 +506,30 @@ def extract_quality(text):
     return list(dict.fromkeys(found))
 
 
+def extract_languages(text):
+    return [name for name in LANGS if LANG_RE[name].search(text or "")]
+
+
 def extract_size(text):
     m = SIZE_RE.search(text or "")
     return f"{m.group(1)} {m.group(2).upper()}" if m else ""
+
+
+def size_mb(text):
+    m = SIZE_RE.search(text or "")
+    if not m:
+        return 0.0
+    v = float(m.group(1))
+    return v * 1024 if m.group(2).upper() == "GB" else v
+
+
+def quality_rank(text):
+    ranks = [QUALITY_RANK.get(q, 0) for q in extract_quality(text)]
+    return max(ranks) if ranks else 0
+
+
+def _text(m):
+    return m.get("caption") or m.get("title") or ""
 
 
 def clean_movie_title(text):
@@ -484,26 +548,100 @@ def clean_movie_title(text):
 
 def get_available_qualities(results):
     found = set()
-    for movie in results:
-        found.update(extract_quality(movie.get("caption") or movie.get("title") or ""))
+    for m in results:
+        found.update(extract_quality(_text(m)))
     return [q for q in QUALITY_ORDER if q in found]
 
 
-def filter_results_by_quality(results, selected_quality):
-    if not selected_quality or selected_quality.lower() == "all":
-        return results
-
-    want = selected_quality.upper()
-    return [m for m in results
-            if want in extract_quality(m.get("caption") or m.get("title") or "")]
+def get_available_langs(results):
+    found = set()
+    for m in results:
+        found.update(extract_languages(_text(m)))
+    return [l for l in LANGS if l in found]
 
 
-def get_view(query, offset=0, quality="all"):
-    """Everything needed to draw one page: (page_items, filtered_total, qualities)."""
+def apply_filters(results, quality=None, lang=None):
+    out = results
+    if quality:
+        out = [m for m in out if quality in extract_quality(_text(m))]
+    if lang:
+        out = [m for m in out if lang in extract_languages(_text(m))]
+    return out
+
+
+def sort_results(results, sort, query):
+    if sort == "l":
+        return sorted(results, key=lambda m: -size_mb(_text(m)))
+    if sort == "s":
+        return sorted(results, key=lambda m: (size_mb(_text(m)) == 0, size_mb(_text(m))))
+    if sort == "q":
+        return sorted(results, key=lambda m: (-quality_rank(_text(m)), -size_mb(_text(m))))
+
+    # "b" = best match: title starts with query → contains query → rest; newest first
+    norm = clean_title(query).lower()
+
+    def rel(m):
+        t = clean_title(m.get("title") or "").lower()
+        if norm and t.startswith(norm):
+            r = 0
+        elif norm and norm in t:
+            r = 1
+        else:
+            r = 2
+        return (r, -(m.get("message_id") or 0))
+
+    return sorted(results, key=rel)
+
+
+def parse_query(text):
+    """'Jailer 2 1080p Hindi' → ('Jailer 2', '1080P', 'Hindi')."""
+    quality = None
+    lang = None
+
+    qs = QUALITY_RE.findall(text)
+    if qs:
+        quality = qs[0].upper()
+    ls = extract_languages(text)
+    if ls:
+        lang = ls[0]
+
+    cleaned = QUALITY_RE.sub(" ", text)
+    for name in LANGS:
+        cleaned = LANG_RE[name].sub(" ", cleaned)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+
+    if not cleaned:           # user typed only "hindi" / "1080p" → treat as a normal search
+        return text.strip(), None, None
+    return cleaned, quality, lang
+
+
+# ---- state <-> 3-char callback code (survives restarts, tiny) ----
+
+def enc_state(quality, lang, sort):
+    qc = "0" if not quality else B36[QUALITY_ORDER.index(quality) + 1]
+    lc = "0" if not lang else B36[LANGS.index(lang) + 1]
+    return f"{qc}{lc}{sort if sort in SORTS else 'b'}"
+
+
+def dec_state(code):
+    try:
+        qc, lc, sc = code[0], code[1], code[2]
+        quality = None if qc == "0" else QUALITY_ORDER[B36.index(qc) - 1]
+        lang = None if lc == "0" else LANGS[B36.index(lc) - 1]
+        sort = sc if sc in SORTS else "b"
+        return (quality, lang, sort)
+    except Exception:
+        return DEFAULT_STATE
+
+
+def get_view(query, offset=0, state=DEFAULT_STATE):
+    """Everything needed to draw one page: (page_items, filtered_total, qualities, langs)."""
+    quality, lang, sort = state
     all_results = get_all_results(query)
     qualities = get_available_qualities(all_results)
-    filtered = filter_results_by_quality(all_results, quality)
-    return filtered[offset: offset + LIMIT], len(filtered), qualities
+    langs = get_available_langs(all_results)
+    filtered = sort_results(apply_filters(all_results, quality, lang), sort, query)
+    return filtered[offset: offset + LIMIT], len(filtered), qualities, langs
 
 
 # =========================================================
@@ -530,28 +668,54 @@ def movie_label(movie):
     return label[:60]
 
 
-def build_buttons(results, query, offset, total, selected_quality="all", qualities=None):
+def _chip_rows(chips, per_row):
+    return [chips[i:i + per_row] for i in range(0, len(chips), per_row)]
+
+
+def build_buttons(results, query, offset, total, state=DEFAULT_STATE, qualities=None, langs=None):
     q = safe_query(query)
-    sel = (selected_quality or "all").lower()
+    quality, lang, sort = state
     total_pages = max(1, -(-total // LIMIT))
     current_page = offset // LIMIT + 1
     rows = []
 
-    # ---- quality chips ----
-    if qualities:
-        chips = [btn(("✓ " if sel == "all" else "") + "All", f"quality|all|{q}",
-                     style=STYLE_ACTIVE if sel == "all" else STYLE_CONTROL)]
-        for qual in qualities:
-            on = sel == qual.lower()
-            chips.append(btn(("✓ " if on else "") + qual, f"quality|{qual}|{q}",
+    def cb(action, off, st):
+        return f"{action}|{off}|{enc_state(*st)}|{q}"
+
+    # ---- quality chips (only when there is something to choose) ----
+    if qualities and len(qualities) > 1:
+        chips = [btn(("✓ " if not quality else "") + "All Quality",
+                     cb("v", 0, (None, lang, sort)),
+                     style=STYLE_ACTIVE if not quality else STYLE_CONTROL)]
+        for item in qualities:
+            on = quality == item
+            chips.append(btn(("✓ " if on else "") + item,
+                             cb("v", 0, (None if on else item, lang, sort)),
                              style=STYLE_ACTIVE if on else STYLE_CONTROL))
-        for i in range(0, len(chips), 4):
-            rows.append(chips[i:i + 4])
+        rows += _chip_rows(chips, 4)
+
+    # ---- language chips ----
+    if langs and len(langs) > 1:
+        chips = [btn(("✓ " if not lang else "") + "All Languages",
+                     cb("v", 0, (quality, None, sort)),
+                     style=STYLE_ACTIVE if not lang else STYLE_CONTROL)]
+        for item in langs:
+            on = lang == item
+            chips.append(btn(("✓ " if on else "") + item,
+                             cb("v", 0, (quality, None if on else item, sort)),
+                             style=STYLE_ACTIVE if on else STYLE_CONTROL))
+        rows += _chip_rows(chips, 3)
+
+    # ---- sort + count ----
+    next_sort = SORTS[(SORTS.index(sort) + 1) % len(SORTS)]
+    rows.append([
+        btn(f"Sort: {SORT_LABEL[sort]}", cb("v", 0, (quality, lang, next_sort)), style=STYLE_CONTROL),
+        btn(f"{total} files", "noop"),
+    ])
 
     # ---- send all ----
     if results:
-        rows.append([btn(f"Send All ({len(results)}) Via PM",
-                         f"getall|{q}|{offset}|{sel.upper() if sel != 'all' else 'all'}",
+        rows.append([btn(f"Send All ({len(results)}) Via PM", cb("a", offset, state),
                          style=STYLE_CONTROL)])
 
     # ---- files ----
@@ -562,14 +726,13 @@ def build_buttons(results, query, offset, total, selected_quality="all", qualiti
 
     # ---- pagination ----
     if total_pages > 1:
-        qual_cb = sel.upper() if sel != "all" else "all"
         nav = []
         if current_page > 1:
-            nav.append(btn("« First", f"page|{q}|0|{qual_cb}", style=STYLE_NAV))
-            nav.append(btn("‹ Prev", f"page|{q}|{max(0, offset - LIMIT)}|{qual_cb}", style=STYLE_NAV))
+            nav.append(btn("« First", cb("v", 0, state), style=STYLE_NAV))
+            nav.append(btn("‹ Prev", cb("v", max(0, offset - LIMIT), state), style=STYLE_NAV))
         if current_page < total_pages:
-            nav.append(btn("Next ›", f"page|{q}|{offset + LIMIT}|{qual_cb}", style=STYLE_NAV))
-            nav.append(btn("Last »", f"page|{q}|{(total_pages - 1) * LIMIT}|{qual_cb}", style=STYLE_NAV))
+            nav.append(btn("Next ›", cb("v", offset + LIMIT, state), style=STYLE_NAV))
+            nav.append(btn("Last »", cb("v", (total_pages - 1) * LIMIT, state), style=STYLE_NAV))
         if nav:
             rows.append(nav)
 
@@ -578,7 +741,7 @@ def build_buttons(results, query, offset, total, selected_quality="all", qualiti
             if p == current_page:
                 pages.append(btn(f"• {p} / {total_pages} •", "noop", style=STYLE_PAGE))
             else:
-                pages.append(btn(str(p), f"page|{q}|{(p - 1) * LIMIT}|{qual_cb}"))
+                pages.append(btn(str(p), cb("v", (p - 1) * LIMIT, state)))
         rows.append(pages)
 
     rows.append([btn("Close", "close", style=STYLE_NAV)])
@@ -757,10 +920,87 @@ def insert_movie(title, message_id, caption, channel_id, file_id):
 
 
 # =========================================================
+# 🧠 SMART GROUP LOGIC
+# =========================================================
+
+CHATTER_WORDS = {
+    "hi", "hii", "hello", "hlo", "hey", "ok", "okay", "k", "thanks", "thank", "thx", "you",
+    "bro", "bhai", "sir", "please", "plz", "pls", "yes", "no", "haan", "nahi", "nhi", "kya",
+    "hai", "hmm", "lol", "good", "morning", "night", "nice", "wow", "bye", "done", "yaar",
+    "bhaiya", "mam", "madam", "sorry", "welcome", "gm", "gn", "acha", "accha", "theek", "thik",
+}
+
+
+def looks_like_chatter(text):
+    """True for group messages that are clearly not a movie search."""
+    t = text.strip()
+    words = t.split()
+    if not words or t.startswith("/"):
+        return True
+    if len(words) > GROUP_MAX_WORDS or len(t) > GROUP_MAX_CHARS:
+        return True
+    if re.search(r'https?://|www\.|t\.me/|@\w+', t, re.I):
+        return True
+    if len(re.sub(r'[\W_]', '', t)) < 3:
+        return True
+    if all(w.lower().strip(".,!?") in CHATTER_WORDS for w in words):
+        return True
+    return False
+
+
+def extract_query(text):
+    """
+    '/search@bot jailer' / '@bot jailer' / 'jailer'  →  (query_text, explicit)
+    explicit=True means the user addressed the bot directly.
+    """
+    t = text.strip()
+    explicit = False
+
+    m = re.match(r'^/(?:search|s|movie|find)(?:@\w+)?(?:\s+(.*))?$', t, re.I | re.S)
+    if m:
+        t = (m.group(1) or "").strip()
+        explicit = True
+
+    if BOT_USERNAME:
+        t2 = re.sub(rf'@{re.escape(BOT_USERNAME)}\b', ' ', t, flags=re.I)
+        if t2 != t:
+            explicit = True
+            t = t2
+
+    return re.sub(r'\s+', ' ', t).strip(), explicit
+
+
+def group_cooldown_ok(user_id):
+    now = time.time()
+    if len(LAST_SEARCH) > 2000:
+        for k in [k for k, ts in LAST_SEARCH.items() if now - ts > 60]:
+            LAST_SEARCH.pop(k, None)
+    last = LAST_SEARCH.get(user_id, 0)
+    if now - last < GROUP_COOLDOWN:
+        return False
+    LAST_SEARCH[user_id] = now
+    return True
+
+
+def requester_id(message):
+    """The user who triggered a result message (we reply to their message in groups)."""
+    r = message.get("reply_to_message") or {}
+    return (r.get("from") or {}).get("id")
+
+
+# =========================================================
 # 💬 MESSAGE HANDLERS
 # =========================================================
 
-def handle_start(chat_id, user, text):
+HELP_TEXT = (
+    "<b>Kaise use karein</b>\n\n"
+    "Movie ya series ka naam type karo.\n"
+    "Filter bhi laga sakte ho: <code>Jailer 2 1080p Hindi</code>\n\n"
+    "Group me: <code>/search naam</code> ya bot ko mention karo."
+)
+
+
+def handle_start(chat_id, user, text, reply_to=None, thread=None):
     user_id = user.get("id")
     parts = text.split()
 
@@ -783,75 +1023,129 @@ def handle_start(chat_id, user, text):
         "Latest movies & series yahan milengi.\n"
         "Bas movie ka naam type karo, result turant paao.\n\n"
         "<i>Fast Search  •  Instant Access  •  Private Delivery</i>\n\n"
-        "Example: <code>Pushpa</code>, <code>KGF</code>, <code>Animal</code>"
+        "Example: <code>Pushpa</code>, <code>KGF 1080p</code>, <code>Animal Hindi</code>"
     )
 
     not_joined = get_not_joined_chats(user_id)
     if not_joined:
         welcome += "\n\nStart karne se pehle neeche diye channels join kar lo."
-        send_message(chat_id, welcome, join_buttons(user_id, not_joined))
+        send_message(chat_id, welcome, join_buttons(user_id, not_joined),
+                     reply_to=reply_to, thread=thread)
     else:
-        send_message(chat_id, welcome)
+        send_message(chat_id, welcome, reply_to=reply_to, thread=thread)
 
 
-def handle_search(chat_id, text):
-    query = safe_query(text)
+def handle_search(msg, text):
+    chat = msg["chat"]
+    chat_id = chat["id"]
+    user = msg.get("from") or {}
+    user_id = user.get("id")
+    in_group = is_group_chat(chat)
+    thread = thread_of(msg)
+    reply_to = msg.get("message_id") if in_group else None
+
+    query_text, explicit = extract_query(text)
+
+    if not query_text:
+        if explicit:
+            send_message(chat_id, "Movie ka naam bhi likho, jaise: <code>/search Jailer 2</code>",
+                         reply_to=reply_to, thread=thread)
+        return
+
+    # ---- group gating: stay quiet unless it really looks like a search ----
+    if in_group:
+        if not explicit and looks_like_chatter(query_text):
+            return
+        if not group_cooldown_ok(user_id):
+            return
+
+    # ---- smart query: pull quality / language out of the text ----
+    q_text, f_quality, f_lang = parse_query(query_text)
+    query = safe_query(q_text)
     if not query:
         return
 
-    page, total, qualities = get_view(query, 0, "all")
+    state = (f_quality, f_lang, "b")
+    note = None
+
+    page, total, qualities, langs = get_view(query, 0, state)
+
+    if not total and (f_quality or f_lang):          # filters too strict → drop them
+        wanted = " ".join(x for x in (f_quality, f_lang) if x)
+        note = f"{wanted} wali file nahi mili, saari files dikha raha hu."
+        state = DEFAULT_STATE
+        page, total, qualities, langs = get_view(query, 0, state)
 
     if page:
-        markup = build_buttons(page, query, 0, total, "all", qualities)
-        tmdb = get_tmdb_data(text)
+        markup = build_buttons(page, query, 0, total, state, qualities, langs)
+        tmdb = get_tmdb_data(q_text)
 
         msg_id = None
         if tmdb and tmdb.get("poster"):
-            msg_id = send_photo(chat_id, tmdb["poster"], result_caption(tmdb, total), markup)
+            msg_id = send_photo(chat_id, tmdb["poster"], result_caption(tmdb, note), markup,
+                                reply_to=reply_to, thread=thread)
 
         if not msg_id:   # no poster, or Telegram rejected it
-            msg_id = send_message(
-                chat_id,
-                f"Results for <b>{esc(query)}</b>\n<b>{total}</b> files found. Select your file:",
-                markup)
+            body = f"Results for <b>{esc(query)}</b>"
+            if note:
+                body += f"\n<i>{esc(note)}</i>"
+            body += "\n\nSelect your file:"
+            msg_id = send_message(chat_id, body, markup, reply_to=reply_to, thread=thread)
 
-        autodelete_in_groups(chat_id, msg_id)
+        autodelete_in_groups(chat_id, msg_id, in_group)
         return
 
     # ---- nothing found ----
-    sug = fuzzy(text)
+    sug = fuzzy(q_text)
 
     if sug:
         msg_id = send_message(
             chat_id,
-            "<b>Not found</b>\n\nDid you mean:\n" + "\n".join(f"• {esc(s)}" for s in sug))
+            "<b>Not found</b>\n\nDid you mean:\n" + "\n".join(f"• {esc(s)}" for s in sug),
+            reply_to=reply_to, thread=thread)
+    elif in_group and not explicit:
+        return          # random chatter that slipped through → no spam in groups
     else:
         msg_id = send_message(
             chat_id,
             "<b>No Results Found</b>\n\n"
-            f"You searched: <code>{esc(text[:100])}</code>\n\n"
+            f"You searched: <code>{esc(query_text[:100])}</code>\n\n"
             "Spelling check karo ya neeche se request submit karo.",
             {"inline_keyboard": [
                 [btn("Search Again", switch="", style="primary")],
                 [btn("Request Movie", switch="/request ", style=STYLE_CONTROL)],
-            ]})
+            ]},
+            reply_to=reply_to, thread=thread)
 
-    autodelete_in_groups(chat_id, msg_id)
+    autodelete_in_groups(chat_id, msg_id, in_group)
 
 
 def handle_message(msg):
-    chat_id = msg["chat"]["id"]
+    chat = msg["chat"]
+    chat_id = chat["id"]
     user = msg.get("from") or {}
     text = (msg.get("text") or "").strip()
 
-    if not text or user.get("is_bot"):
+    if not text:
+        return
+    if user.get("is_bot") and user.get("id") != ANON_ADMIN_ID:
+        return
+    if msg.get("is_automatic_forward") or msg.get("via_bot"):
         return
 
-    if text.startswith("/start"):
-        handle_start(chat_id, user, text)
+    in_group = is_group_chat(chat)
+    thread = thread_of(msg)
+    reply_to = msg.get("message_id") if in_group else None
+
+    if re.match(r'^/start(@\w+)?(\s|$)', text):
+        handle_start(chat_id, user, text, reply_to=reply_to, thread=thread)
         return
 
-    handle_search(chat_id, text)
+    if re.match(r'^/help(@\w+)?\s*$', text, re.I):
+        send_message(chat_id, HELP_TEXT, reply_to=reply_to, thread=thread)
+        return
+
+    handle_search(msg, text)
 
 
 # =========================================================
@@ -880,62 +1174,77 @@ def handle_callback(q):
         ans()
         return
 
-    chat_id = msg["chat"]["id"]
+    chat = msg["chat"]
+    chat_id = chat["id"]
     message_id = msg["message_id"]
-    in_group = str(chat_id).startswith("-")
+    in_group = is_group_chat(chat)
+    thread = thread_of(msg)
 
     try:
-        # ---------- noop ----------
+        # ---------- passive buttons ----------
         if data == "noop":
             ans()
+            return
 
-        # ---------- close ----------
-        elif data == "close":
-            ans()
-            tg("deleteMessage", chat_id=chat_id, message_id=message_id)
-
-        # ---------- quality filter ----------
-        elif data.startswith("quality|"):
-            _, quality, query = data.split("|", 2)
-            page, total, qualities = get_view(query, 0, quality)
-
-            if not total:
-                ans(f"No {quality} files found", alert=True)
-                return
-
-            ans()
-            edit_markup(chat_id, message_id,
-                        build_buttons(page, query, 0, total, quality, qualities))
-
-        # ---------- pagination ----------
-        elif data.startswith("page|"):
-            parts = data.split("|")
-            query, offset = parts[1], int(parts[2])
-            quality = parts[3] if len(parts) > 3 else "all"
-
-            page, total, qualities = get_view(query, offset, quality)
-
-            if not page:
-                ans("No more files found", alert=True)
-                return
-
-            ans()
-            edit_markup(chat_id, message_id,
-                        build_buttons(page, query, offset, total, quality, qualities))
-
-        # ---------- verify ----------
-        elif data == "verify":
+        if data == "verify":
             if not get_not_joined_chats(user_id):
                 ans("Verified! Ab movie select karo.", alert=True)
             else:
                 ans("Abhi tak join nahi kiya. Pehle channel join karo.", alert=True)
+            return
+
+        # ---------- only the person who searched may use a group result ----------
+        if in_group:
+            owner = requester_id(msg)
+            if owner and owner != ANON_ADMIN_ID and owner != user_id:
+                ans("Ye result kisi aur ke liye hai. Apna movie naam type karo.", alert=True)
+                return
+
+        # ---------- close ----------
+        if data == "close":
+            ans()
+            tg("deleteMessage", chat_id=chat_id, message_id=message_id)
+
+        # ---------- view (page / filters / sort) and send-all ----------
+        elif data.startswith("v|") or data.startswith("a|"):
+            action, off, code, query = data.split("|", 3)
+            offset = int(off)
+            view_state = dec_state(code)
+
+            page, total, qualities, langs = get_view(query, offset, view_state)
+
+            if not page:
+                ans("Is combination me koi file nahi mili." if offset == 0 else "No more files found.",
+                    alert=True)
+                return
+
+            if action == "v":
+                ans()
+                edit_markup(chat_id, message_id,
+                            build_buttons(page, query, offset, total, view_state, qualities, langs))
+                return
+
+            # send all (this page, with current filters)
+            ans()
+            if not check_access(chat_id, user_id, thread=thread):
+                return
+
+            if in_group:
+                send_message(chat_id, "Files aapke DM me bhej raha hu...", thread=thread)
+
+            target = user_id if in_group else chat_id
+            items = [(m["channel_id"], m["message_id"]) for m in page]
+
+            threading.Thread(target=send_many,
+                             args=(target, items, chat_id if in_group else None),
+                             daemon=True).start()
 
         # ---------- single movie ----------
         elif data.startswith("get|"):
             _, mid, cid = data.split("|")
             ans()
 
-            if not check_access(chat_id, user_id):
+            if not check_access(chat_id, user_id, thread=thread):
                 return
 
             if in_group:   # group → deep link to DM
@@ -946,37 +1255,15 @@ def handle_callback(q):
                     f"{mention}, neeche button dabao — movie DM me open hogi.",
                     {"inline_keyboard": [[btn("Get Movie",
                                               url=f"https://t.me/{BOT_USERNAME}?start=get_{mid}_{cid}",
-                                              style=STYLE_CONTROL)]]})
+                                              style=STYLE_CONTROL)]]},
+                    thread=thread)
                 return
 
             send_movie_to_user(chat_id, int(cid), int(mid))
 
-        # ---------- send all ----------
-        elif data.startswith("getall|"):
-            parts = data.split("|")
-            query, offset = parts[1], int(parts[2])
-            quality = parts[3] if len(parts) > 3 else "all"
-
-            page, _total, _q = get_view(query, offset, quality)
-
-            if not page:
-                ans("No files found", alert=True)
-                return
-
-            ans()
-
-            if not check_access(chat_id, user_id):
-                return
-
-            if in_group:
-                send_message(chat_id, "Files aapke DM me bhej raha hu...")
-
-            target = user_id if in_group else chat_id
-            items = [(m["channel_id"], m["message_id"]) for m in page]
-
-            threading.Thread(target=send_many,
-                             args=(target, items, chat_id if in_group else None),
-                             daemon=True).start()
+        # ---------- buttons from the old version (before Phase 2) ----------
+        elif data.startswith(("page|", "quality|", "getall|")):
+            ans("Ye purana result hai. Movie ka naam dobara type karo.", alert=True)
 
         else:
             ans()

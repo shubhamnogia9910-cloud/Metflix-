@@ -1,16 +1,18 @@
 """
-Metflix Bot  —  PHASE 2
+Metflix Bot  —  PHASE 3
 -----------------------
-✔ Language filter + Quality filter (chips, combinable, tap again to clear)
-✔ Sort: Best Match / Biggest / Smallest / Best Quality
-✔ Smart query:  "Jailer 2 1080p Hindi"  → search "Jailer 2" with filters pre-applied
-✔ Smart groups: ignores chatter, cooldown, /search + @mention, replies to the
-  user's message, forum-topic support, only the requester can press buttons
-✔ Compact callback format that survives Render restarts (no in-memory sessions)
+✔ Fuzzy search: typo-tolerant "Did you mean" buttons (DB probes + difflib, TMDB fallback)
+✔ One-tap suggestions → results
+✔ Real /request system: /request <name> or the "Request This Movie" button
+  → admin chat gets [Added] [Not Available] buttons → requester is notified automatically
+✔ Already-available check before a request is accepted, daily limit, duplicate guard
+✔ Stateless callbacks — everything survives Render restarts
 
 Env vars: BOT_TOKEN, BOT_USERNAME, SITE_URL, STORAGE_CHANNELS,
           FORCE_CHANNEL_IDS, FORCE_GROUP_IDS, FORCE_CHANNEL_USERNAME,
-          FORCE_GROUP_USERNAME, SUPABASE_URL, SUPABASE_KEY, TMDB_API_KEY
+          FORCE_GROUP_USERNAME, SUPABASE_URL, SUPABASE_KEY, TMDB_API_KEY,
+          REQUEST_CHAT_ID (admin group/channel for requests)   ← NEW
+          ADMIN_IDS (comma separated user ids, optional)        ← NEW
 """
 
 import os
@@ -22,6 +24,7 @@ import logging
 import threading
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
+from difflib import SequenceMatcher
 
 import requests
 from flask import Flask, request
@@ -47,6 +50,11 @@ FORCE_GROUP_USERNAME = (os.getenv("FORCE_GROUP_USERNAME") or "").lstrip("@")
 SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 TMDB_API_KEY = os.getenv("TMDB_API_KEY")
+ADMIN_IDS = _int_list("ADMIN_IDS")
+try:
+    REQUEST_CHAT_ID = int(os.getenv("REQUEST_CHAT_ID", "").strip())
+except ValueError:
+    REQUEST_CHAT_ID = None
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 HEADERS = {
@@ -71,6 +79,10 @@ GROUP_MAX_WORDS = 8    # longer group messages are treated as chatter
 GROUP_MAX_CHARS = 60
 ANON_ADMIN_ID = 1087968824   # Telegram's "GroupAnonymousBot" (admins posting anonymously)
 
+FUZZY_MIN = 0.72             # similarity needed for a "Did you mean" suggestion
+FUZZY_STRICT = 0.84          # stricter in groups when the user did not address the bot
+REQUEST_LIMIT_PER_DAY = 5    # requests per user per 24h
+
 # 🎨 Button colours — change a colour here and it updates everywhere.
 # Valid values: "primary" (blue), "success" (green), "danger" (red), None (default)
 STYLE_FILE = "primary"      # movie / file buttons
@@ -88,6 +100,8 @@ CACHE = {}          # query -> (timestamp, [results])
 CHAT_INFO = {}      # chat_id -> {"title":..., "username":...}
 INSERTED_IDS = set()
 LAST_SEARCH = {}    # user_id -> timestamp (group cooldown)
+REQUEST_LOG = {}    # user_id -> [timestamps of recent requests]
+RECENT_REQ = {}     # normalised movie name -> timestamp (duplicate guard)
 
 
 # =========================================================
@@ -444,32 +458,120 @@ def get_all_results(query):
     return unique
 
 
-def fuzzy(query):
+# =========================================================
+# 🔮 FUZZY SUGGESTIONS ("Did you mean")
+# =========================================================
+
+def _words(text):
+    return clean_title(text).lower().split()
+
+
+def best_window(q_words, t_words):
+    """Best similarity between the query and any same-length slice of the title."""
+    qn = " ".join(q_words)
+    k = len(q_words)
+    best = (0.0, "")
+    for size in sorted({max(1, k - 1), k, k + 1}):
+        for i in range(0, len(t_words) - size + 1):
+            w = " ".join(t_words[i:i + size])
+            sm = SequenceMatcher(None, qn, w)
+            if sm.real_quick_ratio() < best[0] or sm.quick_ratio() < best[0]:
+                continue
+            r = sm.ratio()
+            if r > best[0]:
+                best = (r, w)
+    return best
+
+
+def fuzzy_probes(words):
+    """Short fragments used to pull candidate titles from the DB (typo-safe: start AND end)."""
+    probes = [w[:3] for w in words if len(w) >= 3]
+    longest = max(words, key=len) if words else ""
+    if len(longest) >= 5:
+        probes.append(longest[:4])
+        probes.append(longest[-3:])
+    return list(dict.fromkeys(probes))[:4]
+
+
+def _probe_table(probe, table):
     try:
-        clean_query = clean_title(query).lower()
-        if len(clean_query) <= 3:
+        r = requests.get(f"{SUPABASE_URL}/rest/v1/{table}", headers=HEADERS,
+                         params={"select": "title", "title": f"ilike.%{probe}%", "limit": 60},
+                         timeout=5).json()
+        return [i["title"] for i in r if isinstance(i, dict) and i.get("title")] \
+            if isinstance(r, list) else []
+    except Exception:
+        return []
+
+
+def tmdb_titles(query, n=3):
+    """Spell-corrected candidates from TMDB (movies + series)."""
+    try:
+        res = requests.get("https://api.themoviedb.org/3/search/multi",
+                           params={"api_key": TMDB_API_KEY, "query": clean_title(query)},
+                           timeout=5).json()
+        out = []
+        for m in res.get("results", []):
+            if m.get("media_type", "movie") not in ("movie", "tv"):
+                continue
+            t = m.get("title") or m.get("name")
+            if t:
+                out.append(t)
+            if len(out) >= n:
+                break
+        return out
+    except Exception as e:
+        logger.error(f"TMDB multi error: {e}")
+        return []
+
+
+def suggest_titles(query, strict=False, limit=5):
+    """Up to `limit` movie names the user probably meant (each is guaranteed ≤48 bytes)."""
+    try:
+        words = _words(query)
+        qn = " ".join(words)
+        if len(qn) < 4:
             return []
 
-        tables = get_search_tables(clean_query)
+        key = f"~sg~{int(strict)}~{qn}"
+        hit = CACHE.get(key)
+        if hit and time.time() - hit[0] < CACHE_TTL:
+            return hit[1]
 
-        def one(table):
-            try:
-                r = requests.get(f"{SUPABASE_URL}/rest/v1/{table}", headers=HEADERS,
-                                 params={"select": "title", "title": f"ilike.%{clean_query}%",
-                                         "limit": 5}, timeout=5).json()
-                return [i["title"] for i in r if "title" in i] if isinstance(r, list) else []
-            except Exception:
-                return []
+        threshold = FUZZY_STRICT if strict else FUZZY_MIN
+        tasks = [(p, t) for p in fuzzy_probes(words) for t in ALL_TABLES]
 
-        suggestions = []
+        titles = []
         with ThreadPoolExecutor(max_workers=len(ALL_TABLES)) as executor:
-            for titles in executor.map(one, tables):
-                suggestions.extend(titles)
+            for found in executor.map(lambda pt: _probe_table(*pt), tasks):
+                titles.extend(found)
 
-        return list(dict.fromkeys(suggestions))[:10]
+        scored = {}
+        for title in set(titles):
+            r, w = best_window(words, _words(title))
+            if r >= threshold and w and w != qn:
+                cur = scored.get(w, [0.0, 0])
+                scored[w] = [max(cur[0], r), cur[1] + 1]
+
+        ranked = sorted(scored.items(), key=lambda kv: (-kv[1][0], -kv[1][1]))
+        out = [safe_query(w.title()) for w, _ in ranked[:limit]]
+
+        # not enough? ask TMDB for the correct spelling and keep only what we actually have
+        if len(out) < 3:
+            seen = {o.lower() for o in out}
+            for t in tmdb_titles(query):
+                label = safe_query(t)
+                if not label or label.lower() in seen or len(out) >= limit:
+                    continue
+                if get_all_results(label):
+                    out.append(label)
+                    seen.add(label.lower())
+
+        _cache_put(key, out)
+        return out
 
     except Exception as e:
-        logger.error(f"Fuzzy Error: {e}")
+        logger.error(f"Suggest Error: {e}")
         return []
 
 
@@ -995,7 +1097,9 @@ def requester_id(message):
 HELP_TEXT = (
     "<b>Kaise use karein</b>\n\n"
     "Movie ya series ka naam type karo.\n"
-    "Filter bhi laga sakte ho: <code>Jailer 2 1080p Hindi</code>\n\n"
+    "Filter bhi laga sakte ho: <code>Jailer 2 1080p Hindi</code>\n"
+    "Spelling galat ho to bot khud suggestion dega.\n\n"
+    "Nahi mili? <code>/request movie naam</code> bhejo, add hote hi bata denge.\n\n"
     "Group me: <code>/search naam</code> ya bot ko mention karo."
 )
 
@@ -1035,6 +1139,71 @@ def handle_start(chat_id, user, text, reply_to=None, thread=None):
         send_message(chat_id, welcome, reply_to=reply_to, thread=thread)
 
 
+def deliver_results(chat_id, q_text, filters, reply_to, thread, in_group):
+    """Search and send the result card. Returns True if a card was sent."""
+    query = safe_query(q_text)
+    if not query:
+        return False
+
+    state = (filters[0], filters[1], "b")
+    note = None
+
+    page, total, qualities, langs = get_view(query, 0, state)
+
+    if not total and (filters[0] or filters[1]):          # filters too strict → drop them
+        wanted = " ".join(x for x in filters if x)
+        note = f"{wanted} wali file nahi mili, saari files dikha raha hu."
+        state = DEFAULT_STATE
+        page, total, qualities, langs = get_view(query, 0, state)
+
+    if not page:
+        return False
+
+    markup = build_buttons(page, query, 0, total, state, qualities, langs)
+    tmdb = get_tmdb_data(q_text)
+
+    msg_id = None
+    if tmdb and tmdb.get("poster"):
+        msg_id = send_photo(chat_id, tmdb["poster"], result_caption(tmdb, note), markup,
+                            reply_to=reply_to, thread=thread)
+
+    if not msg_id:   # no poster, or Telegram rejected it
+        body = f"Results for <b>{esc(query)}</b>"
+        if note:
+            body += f"\n<i>{esc(note)}</i>"
+        body += "\n\nSelect your file:"
+        msg_id = send_message(chat_id, body, markup, reply_to=reply_to, thread=thread)
+
+    autodelete_in_groups(chat_id, msg_id, in_group)
+    return True
+
+
+def send_not_found(chat_id, q_text, shown_text, explicit, in_group, reply_to, thread):
+    q = safe_query(q_text)
+    if not q:
+        return
+
+    strict = in_group and not explicit
+    sug = suggest_titles(q_text, strict=strict)
+
+    if not sug and strict:
+        return          # random chatter that slipped through → no spam in groups
+
+    rows = [[btn(sname, f"s|{safe_query(sname)}", style=STYLE_FILE)] for sname in sug]
+    rows.append([btn("Request This Movie", f"rq|{q}", style=STYLE_CONTROL)])
+    rows.append([btn("Close", "close", style=STYLE_NAV)])
+
+    if sug:
+        text = "<b>Not found</b>\n\nDid you mean:"
+    else:
+        text = ("<b>No Results Found</b>\n\n"
+                f"You searched: <code>{esc(shown_text[:100])}</code>\n\n"
+                "Spelling check karo, ya neeche se request submit karo.")
+
+    msg_id = send_message(chat_id, text, {"inline_keyboard": rows}, reply_to=reply_to, thread=thread)
+    autodelete_in_groups(chat_id, msg_id, in_group)
+
+
 def handle_search(msg, text):
     chat = msg["chat"]
     chat_id = chat["id"]
@@ -1061,63 +1230,166 @@ def handle_search(msg, text):
 
     # ---- smart query: pull quality / language out of the text ----
     q_text, f_quality, f_lang = parse_query(query_text)
+
+    if deliver_results(chat_id, q_text, (f_quality, f_lang), reply_to, thread, in_group):
+        return
+
+    send_not_found(chat_id, q_text, query_text, explicit, in_group, reply_to, thread)
+
+
+# =========================================================
+# 📩 MOVIE REQUESTS
+# =========================================================
+
+def request_targets():
+    if REQUEST_CHAT_ID:
+        return [REQUEST_CHAT_ID]
+    return list(ADMIN_IDS)
+
+
+def clean_request_name(text):
+    t = re.sub(r'https?://\S+|www\.\S+|@\w+', ' ', text or '')
+    return re.sub(r'\s+', ' ', t).strip()[:80].strip()
+
+
+def is_admin(user_id, chat_id):
+    if user_id in ADMIN_IDS:
+        return True
+    try:
+        res = requests.get(f"{API_URL}/getChatMember",
+                           params={"chat_id": chat_id, "user_id": user_id}, timeout=5).json()
+        return res.get("ok") and res["result"].get("status") in ("administrator", "creator")
+    except Exception:
+        return False
+
+
+def submit_request(user, chat, name_raw, reply_to=None, thread=None):
+    """Validate + forward a request to the admins. Returns True if it was submitted."""
+    chat_id = chat["id"]
+    in_group = is_group_chat(chat)
+    uid = user.get("id")
+
+    def say(text, buttons=None):
+        mid = send_message(chat_id, text, buttons, reply_to=reply_to, thread=thread)
+        autodelete_in_groups(chat_id, mid, in_group)
+
+    name = clean_request_name(name_raw)
+    norm = clean_title(name).lower()
+
+    if len(norm) < 2:
+        say("Movie ka naam bhi likho, jaise: <code>/request Jailer 2</code>")
+        return False
+
+    # already in the library? send them there instead of bothering the admins
+    q_text, _, _ = parse_query(name)
     query = safe_query(q_text)
-    if not query:
+    if query and get_all_results(query):
+        say(f"<b>{esc(name)}</b> pehle se available hai!",
+            {"inline_keyboard": [[btn("Show Results", f"s|{query}", style=STYLE_CONTROL)]]})
+        return False
+
+    targets = request_targets()
+    if not targets:
+        say("Request system abhi set nahi hai. Admin se contact karo.")
+        return False
+
+    now = time.time()
+    recent = [t for t in REQUEST_LOG.get(uid, []) if now - t < 86400]
+    if len(recent) >= REQUEST_LIMIT_PER_DAY:
+        say(f"Aaj ki limit ({REQUEST_LIMIT_PER_DAY} requests) poori ho gayi. Kal dobara try karo.")
+        return False
+
+    if now - RECENT_REQ.get(norm, 0) < 86400:
+        say(f"<b>{esc(name)}</b> ki request pehle se submit hai. Add hote hi bata denge.")
+        return False
+
+    by = esc(user.get("first_name", "User"))
+    if user.get("username"):
+        by += f" @{esc(user['username'])}"
+    origin = chat.get("title") or ("Group" if in_group else "Private chat")
+
+    admin_text = (
+        "<b>New Movie Request</b>\n\n"
+        f"Movie: {esc(name)}\n"
+        f"By: {esc(user.get('first_name', 'User'))} ({uid})"
+        + (f" @{esc(user['username'])}" if user.get("username") else "") + "\n"
+        f"From: {esc(origin)}"
+    )
+    markup = {"inline_keyboard": [[
+        btn("Added", f"ra|ok|{uid}|{chat_id}", style="success"),
+        btn("Not Available", f"ra|no|{uid}|{chat_id}", style="danger"),
+    ]]}
+
+    delivered = False
+    for target in targets:
+        if send_message(target, admin_text, markup):
+            delivered = True
+
+    if not delivered:
+        say("Request bhej nahi paya. Thodi der baad dobara try karo.")
+        return False
+
+    recent.append(now)
+    REQUEST_LOG[uid] = recent
+    RECENT_REQ[norm] = now
+    if len(RECENT_REQ) > 2000:
+        for k in [k for k, ts in RECENT_REQ.items() if now - ts > 86400]:
+            RECENT_REQ.pop(k, None)
+    if len(REQUEST_LOG) > 2000:
+        for k in [k for k, v in REQUEST_LOG.items() if not any(now - t < 86400 for t in v)]:
+            REQUEST_LOG.pop(k, None)
+
+    say(f"<b>Request submit ho gayi</b>\n\n{esc(name)}\n\nAdd hote hi aapko bata denge.")
+    return True
+
+
+def handle_request_action(q, msg, data, ans):
+    """Admin pressed [Added] / [Not Available] on a request message. Fully stateless."""
+    try:
+        _, action, uid, origin = data.split("|", 3)
+        uid, origin = int(uid), int(origin)
+    except Exception:
+        ans()
         return
 
-    state = (f_quality, f_lang, "b")
-    note = None
+    admin_chat = msg["chat"]["id"]
+    admin = q["from"]
 
-    page, total, qualities, langs = get_view(query, 0, state)
-
-    if not total and (f_quality or f_lang):          # filters too strict → drop them
-        wanted = " ".join(x for x in (f_quality, f_lang) if x)
-        note = f"{wanted} wali file nahi mili, saari files dikha raha hu."
-        state = DEFAULT_STATE
-        page, total, qualities, langs = get_view(query, 0, state)
-
-    if page:
-        markup = build_buttons(page, query, 0, total, state, qualities, langs)
-        tmdb = get_tmdb_data(q_text)
-
-        msg_id = None
-        if tmdb and tmdb.get("poster"):
-            msg_id = send_photo(chat_id, tmdb["poster"], result_caption(tmdb, note), markup,
-                                reply_to=reply_to, thread=thread)
-
-        if not msg_id:   # no poster, or Telegram rejected it
-            body = f"Results for <b>{esc(query)}</b>"
-            if note:
-                body += f"\n<i>{esc(note)}</i>"
-            body += "\n\nSelect your file:"
-            msg_id = send_message(chat_id, body, markup, reply_to=reply_to, thread=thread)
-
-        autodelete_in_groups(chat_id, msg_id, in_group)
+    if not is_admin(admin["id"], admin_chat):
+        ans("Sirf admin ye kar sakte hain.", alert=True)
         return
 
-    # ---- nothing found ----
-    sug = fuzzy(q_text)
+    text = msg.get("text") or ""
+    m = re.search(r'^Movie: (.+)$', text, re.M)
+    name = m.group(1).strip() if m else "Your movie"
+    m2 = re.search(r'^By: (.+?) \(\d+\)', text, re.M)
+    req_name = m2.group(1).strip() if m2 else "User"
 
-    if sug:
-        msg_id = send_message(
-            chat_id,
-            "<b>Not found</b>\n\nDid you mean:\n" + "\n".join(f"• {esc(s)}" for s in sug),
-            reply_to=reply_to, thread=thread)
-    elif in_group and not explicit:
-        return          # random chatter that slipped through → no spam in groups
+    ok = action == "ok"
+    status = "Added" if ok else "Not available"
+
+    tg("editMessageText", chat_id=admin_chat, message_id=msg["message_id"],
+       text=esc(text) + f"\n\n<b>Status: {status}</b> by {esc(admin.get('first_name', 'Admin'))}",
+       parse_mode="HTML")
+    ans("Done. User ko bata diya jaayega.")
+
+    if ok:
+        search_q = safe_query(parse_query(name)[0])
+        body = f"<b>{esc(name)}</b> ab available hai!\nNeeche button dabao aur search karo."
+        markup = {"inline_keyboard": [[btn("Search Now", f"s|{search_q}", style=STYLE_CONTROL)]]}
     else:
-        msg_id = send_message(
-            chat_id,
-            "<b>No Results Found</b>\n\n"
-            f"You searched: <code>{esc(query_text[:100])}</code>\n\n"
-            "Spelling check karo ya neeche se request submit karo.",
-            {"inline_keyboard": [
-                [btn("Search Again", switch="", style="primary")],
-                [btn("Request Movie", switch="/request ", style=STYLE_CONTROL)],
-            ]},
-            reply_to=reply_to, thread=thread)
+        body = (f"Sorry, <b>{esc(name)}</b> abhi available nahi hai.\n"
+                "Jaise hi mili, hum add kar denge.")
+        markup = None
 
-    autodelete_in_groups(chat_id, msg_id, in_group)
+    if send_message(uid, body, markup):
+        return
+
+    # user never started the bot in DM → tell them in the group they asked from
+    if origin < 0:
+        mention = f"<a href='tg://user?id={uid}'>{esc(req_name)}</a>"
+        mid = send_message(origin, f"{mention}, {body}", markup)
+        autodelete_in_groups(origin, mid, True)
 
 
 def handle_message(msg):
@@ -1143,6 +1415,11 @@ def handle_message(msg):
 
     if re.match(r'^/help(@\w+)?\s*$', text, re.I):
         send_message(chat_id, HELP_TEXT, reply_to=reply_to, thread=thread)
+        return
+
+    m = re.match(r'^/(?:request|req)(?:@\w+)?(?:\s+(.*))?$', text, re.I | re.S)
+    if m:
+        submit_request(user, chat, m.group(1) or "", reply_to=reply_to, thread=thread)
         return
 
     handle_search(msg, text)
@@ -1191,6 +1468,11 @@ def handle_callback(q):
                 ans("Verified! Ab movie select karo.", alert=True)
             else:
                 ans("Abhi tak join nahi kiya. Pehle channel join karo.", alert=True)
+            return
+
+        # ---------- admin decision on a movie request ----------
+        if data.startswith("ra|"):
+            handle_request_action(q, msg, data, ans)
             return
 
         # ---------- only the person who searched may use a group result ----------
@@ -1260,6 +1542,23 @@ def handle_callback(q):
                 return
 
             send_movie_to_user(chat_id, int(cid), int(mid))
+
+        # ---------- "Did you mean" suggestion ----------
+        elif data.startswith("s|"):
+            ans()
+            label = data[2:]
+            reply_to = (msg.get("reply_to_message") or {}).get("message_id") if in_group else None
+            if deliver_results(chat_id, label, (None, None), reply_to, thread, in_group):
+                tg("deleteMessage", chat_id=chat_id, message_id=message_id)
+            else:
+                send_message(chat_id, "Is naam se koi file nahi mili.", reply_to=reply_to, thread=thread)
+
+        # ---------- "Request This Movie" ----------
+        elif data.startswith("rq|"):
+            ans()
+            reply_to = (msg.get("reply_to_message") or {}).get("message_id") if in_group else None
+            if submit_request(q["from"], chat, data[3:], reply_to=reply_to, thread=thread):
+                tg("deleteMessage", chat_id=chat_id, message_id=message_id)
 
         # ---------- buttons from the old version (before Phase 2) ----------
         elif data.startswith(("page|", "quality|", "getall|")):

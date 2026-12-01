@@ -1,6 +1,6 @@
 """
-Metflix Bot  —  PHASE 3
------------------------
+Metflix Bot  —  PHASE 3 + REQUEST FLOW (PART A + B)
+-----------------------------------------------
 ✔ Fuzzy search: typo-tolerant "Did you mean" buttons (DB probes + difflib, TMDB fallback)
 ✔ One-tap suggestions → results
 ✔ Real /request system: /request <name> or the "Request This Movie" button
@@ -8,11 +8,27 @@ Metflix Bot  —  PHASE 3
 ✔ Already-available check before a request is accepted, daily limit, duplicate guard
 ✔ Stateless callbacks — everything survives Render restarts
 
+NEW in Part A  (TMDB confirm flow)
+✔ Movie not found → bot shows TMDB options: "Kya inme se aapki movie hai?"
+✔ User picks one → DB is searched again with the exact TMDB title (+ spelling variants)
+     found     → normal result card (with the correct TMDB poster)
+     not found → "abhi database me nahi hai" + [Request This Movie]
+✔ Request carries the TMDB name, year and link to the admin chat
+✔ Group chatter protection: weak TMDB matches stay silent in groups
+
+NEW in Part B  (requests live in Supabase, table `movie_requests`)
+✔ Requests survive Render restarts (nothing is kept in RAM any more)
+✔ Same title = ONE admin message with a live "Requests: N" counter; users are merged
+✔ Admin presses [Added] / [Not Available] → EVERY requester gets a Hindi + English message
+✔ A request row is deleted right after its user is notified (60-day auto-expiry as backup)
+✔ /request <name> now confirms through TMDB first, so requests merge by TMDB id
+✔ Old admin buttons (before Part B) keep working
+
 Env vars: BOT_TOKEN, BOT_USERNAME, SITE_URL, STORAGE_CHANNELS,
           FORCE_CHANNEL_IDS, FORCE_GROUP_IDS, FORCE_CHANNEL_USERNAME,
           FORCE_GROUP_USERNAME, SUPABASE_URL, SUPABASE_KEY, TMDB_API_KEY,
-          REQUEST_CHAT_ID (admin group/channel for requests)   ← NEW
-          ADMIN_IDS (comma separated user ids, optional)        ← NEW
+          REQUEST_CHAT_ID (admin group/channel for requests)
+          ADMIN_IDS (comma separated user ids, optional)
 """
 
 import os
@@ -22,7 +38,7 @@ import time
 import html
 import logging
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 
@@ -83,6 +99,9 @@ FUZZY_MIN = 0.72             # similarity needed for a "Did you mean" suggestion
 FUZZY_STRICT = 0.84          # stricter in groups when the user did not address the bot
 REQUEST_LIMIT_PER_DAY = 5    # requests per user per 24h
 
+TMDB_OPTIONS = 4             # how many "is this your movie?" buttons to show
+TMDB_STRICT_SIM = 0.75       # in groups (bot not addressed) TMDB option must look this similar
+
 # 🎨 Button colours — change a colour here and it updates everywhere.
 # Valid values: "primary" (blue), "success" (green), "danger" (red), None (default)
 STYLE_FILE = "primary"      # movie / file buttons
@@ -100,8 +119,6 @@ CACHE = {}          # query -> (timestamp, [results])
 CHAT_INFO = {}      # chat_id -> {"title":..., "username":...}
 INSERTED_IDS = set()
 LAST_SEARCH = {}    # user_id -> timestamp (group cooldown)
-REQUEST_LOG = {}    # user_id -> [timestamps of recent requests]
-RECENT_REQ = {}     # normalised movie name -> timestamp (duplicate guard)
 
 
 # =========================================================
@@ -364,6 +381,111 @@ def get_tmdb_data(query):
     except Exception as e:
         logger.error(f"TMDB Error: {e}")
         return None
+
+
+def tmdb_candidates(query, n=TMDB_OPTIONS, min_sim=0.0):
+    """
+    'Kya inme se aapki movie hai?' options straight from TMDB (movies + series).
+    Returns [{"kind": "m"|"t", "id": int, "title": str, "year": str}].
+    min_sim filters out weak matches (used in groups so random chatter stays silent).
+    """
+    try:
+        q = clean_title(query)
+        if not q:
+            return []
+
+        res = requests.get("https://api.themoviedb.org/3/search/multi",
+                           params={"api_key": TMDB_API_KEY, "query": q},
+                           timeout=5).json()
+
+        qn = q.lower()
+        out, seen = [], set()
+        for m in res.get("results", []):
+            media = m.get("media_type")
+            if media not in ("movie", "tv") or not m.get("id"):
+                continue
+
+            title = m.get("title") or m.get("name")
+            if not title:
+                continue
+
+            key = (media, m["id"])
+            if key in seen:
+                continue
+
+            if min_sim and SequenceMatcher(None, qn, clean_title(title).lower()).ratio() < min_sim:
+                continue
+
+            seen.add(key)
+            out.append({
+                "kind": "t" if media == "tv" else "m",
+                "id": int(m["id"]),
+                "title": title,
+                "year": (m.get("release_date") or m.get("first_air_date") or "")[:4],
+            })
+            if len(out) >= n:
+                break
+
+        return out
+
+    except Exception as e:
+        logger.error(f"TMDB candidates error: {e}")
+        return []
+
+
+def tmdb_detail(kind, tid):
+    """Full details of one TMDB pick. kind: 'm' = movie, 't' = series."""
+    try:
+        path = "tv" if kind == "t" else "movie"
+        res = requests.get(f"https://api.themoviedb.org/3/{path}/{int(tid)}",
+                           params={"api_key": TMDB_API_KEY}, timeout=5).json()
+
+        if not isinstance(res, dict) or not res.get("id"):
+            return None
+
+        title = res.get("title") or res.get("name") or ""
+        if not title:
+            return None
+
+        original = res.get("original_title") or res.get("original_name") or ""
+        names = [title]
+        if original and original.lower() != title.lower() and original.isascii():
+            names.append(original)
+
+        poster_path = res.get("poster_path")
+        return {
+            "kind": kind,
+            "id": int(res["id"]),
+            "title": title,
+            "year": (res.get("release_date") or res.get("first_air_date") or "")[:4],
+            "rating": res.get("vote_average", "N/A"),
+            "overview": res.get("overview") or "",
+            "poster": f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else None,
+            "search_names": names,
+        }
+
+    except Exception as e:
+        logger.error(f"TMDB detail error: {e}")
+        return None
+
+
+def title_variants(names):
+    """Spelling variants to probe the DB with ('Spider-Man' → also 'Spider Man'), de-duplicated."""
+    out, seen = [], set()
+    for n in names:
+        for v in (n, re.sub(r'[-–—:.]+', ' ', n)):
+            key = clean_title(v).lower()
+            if key and key not in seen:
+                seen.add(key)
+                out.append(safe_query(v))
+    return out
+
+
+def tmdb_label(c):
+    """Button text for one TMDB option: 'Jailer (2023) · Movie'."""
+    year = f" ({c['year']})" if c.get("year") else ""
+    kind = "Series" if c["kind"] == "t" else "Movie"
+    return f"{c['title'][:38]}{year} · {kind}"
 
 
 def result_caption(tmdb, note=None):
@@ -1139,8 +1261,9 @@ def handle_start(chat_id, user, text, reply_to=None, thread=None):
         send_message(chat_id, welcome, reply_to=reply_to, thread=thread)
 
 
-def deliver_results(chat_id, q_text, filters, reply_to, thread, in_group):
-    """Search and send the result card. Returns True if a card was sent."""
+def deliver_results(chat_id, q_text, filters, reply_to, thread, in_group, tmdb=None):
+    """Search and send the result card. Returns True if a card was sent.
+    `tmdb` (optional) = an already-confirmed TMDB pick, so the card shows exactly that poster."""
     query = safe_query(q_text)
     if not query:
         return False
@@ -1160,7 +1283,7 @@ def deliver_results(chat_id, q_text, filters, reply_to, thread, in_group):
         return False
 
     markup = build_buttons(page, query, 0, total, state, qualities, langs)
-    tmdb = get_tmdb_data(q_text)
+    tmdb = tmdb or get_tmdb_data(q_text)
 
     msg_id = None
     if tmdb and tmdb.get("poster"):
@@ -1179,28 +1302,68 @@ def deliver_results(chat_id, q_text, filters, reply_to, thread, in_group):
 
 
 def send_not_found(chat_id, q_text, shown_text, explicit, in_group, reply_to, thread):
+    """Nothing in the DB: show 'Did you mean' (files we have) + TMDB options
+    ('Kya inme se aapki movie hai?') + a request fallback."""
     q = safe_query(q_text)
     if not q:
         return
 
     strict = in_group and not explicit
-    sug = suggest_titles(q_text, strict=strict)
+    sug = suggest_titles(q_text, strict=strict, limit=3)
+    cands = tmdb_candidates(q_text, n=TMDB_OPTIONS,
+                            min_sim=TMDB_STRICT_SIM if strict else 0.0)
 
-    if not sug and strict:
+    # don't show a TMDB option that only repeats a DB suggestion
+    have = {clean_title(s).lower() for s in sug}
+    cands = [c for c in cands if clean_title(c["title"]).lower() not in have]
+
+    if not sug and not cands and strict:
         return          # random chatter that slipped through → no spam in groups
 
     rows = [[btn(sname, f"s|{safe_query(sname)}", style=STYLE_FILE)] for sname in sug]
-    rows.append([btn("Request This Movie", f"rq|{q}", style=STYLE_CONTROL)])
+    rows += [[btn(tmdb_label(c), f"tm|{c['kind']}|{c['id']}", style=STYLE_FILE)] for c in cands]
+
+    if cands:
+        rows.append([btn("Inme nahi hai? Jo likha wahi request karo", f"rq|{q}",
+                         style=STYLE_CONTROL)])
+    else:
+        rows.append([btn("Request This Movie", f"rq|{q}", style=STYLE_CONTROL)])
     rows.append([btn("Close", "close", style=STYLE_NAV)])
 
-    if sug:
-        text = "<b>Not found</b>\n\nDid you mean:"
+    if sug or cands:
+        text = "<b>Not found</b>\n\nKya inme se aapki movie hai? Ek chuno:"
     else:
         text = ("<b>No Results Found</b>\n\n"
                 f"You searched: <code>{esc(shown_text[:100])}</code>\n\n"
                 "Spelling check karo, ya neeche se request submit karo.")
 
     msg_id = send_message(chat_id, text, {"inline_keyboard": rows}, reply_to=reply_to, thread=thread)
+    autodelete_in_groups(chat_id, msg_id, in_group)
+
+
+def offer_request(chat_id, info, reply_to, thread, in_group):
+    """User picked a TMDB title that is not in our DB → show it with a Request button."""
+    year = f" ({esc(info['year'])})" if info.get("year") else ""
+    try:
+        rating = f"\n★ <b>{float(info['rating']):.1f}</b> / 10"
+    except (TypeError, ValueError):
+        rating = ""
+
+    caption = (f"<b>{esc(info['title'])}</b>{year}{rating}\n\n"
+               "Ye abhi hamare database me nahi hai.\n"
+               "Request kar do, add hote hi aapko bata denge.")
+    markup = {"inline_keyboard": [
+        [btn("Request This Movie", f"rt|{info['kind']}|{info['id']}", style=STYLE_CONTROL)],
+        [btn("Close", "close", style=STYLE_NAV)],
+    ]}
+
+    msg_id = None
+    if info.get("poster"):
+        msg_id = send_photo(chat_id, info["poster"], caption, markup,
+                            reply_to=reply_to, thread=thread)
+    if not msg_id:
+        msg_id = send_message(chat_id, caption, markup, reply_to=reply_to, thread=thread)
+
     autodelete_in_groups(chat_id, msg_id, in_group)
 
 
@@ -1238,8 +1401,71 @@ def handle_search(msg, text):
 
 
 # =========================================================
-# 📩 MOVIE REQUESTS
+# 📩 MOVIE REQUESTS  (saved in the Supabase table `movie_requests`)
 # =========================================================
+# One row = one user waiting for one title. The same title always gets the same
+# req_key, so many users share ONE admin message (with a live "Requests: N" count).
+# Rows are deleted as soon as the user has been notified (or after REQUEST_TTL_DAYS),
+# so the table stays tiny. Nothing lives in RAM, so Render restarts lose nothing.
+
+REQ_TABLE = "movie_requests"
+REQUEST_TTL_DAYS = 60
+PROCESSING = set()           # request keys being notified right now (double-click guard)
+_LAST_CLEANUP = [0.0]
+
+
+def _sb_url(table):
+    return f"{SUPABASE_URL}/rest/v1/{table}"
+
+
+def sb_select(table, params):
+    """List of rows, or None when the call failed (so 'empty' and 'error' stay different)."""
+    try:
+        r = requests.get(_sb_url(table), headers=HEADERS, params=params, timeout=8)
+        if r.status_code == 200:
+            data = r.json()
+            return data if isinstance(data, list) else None
+        logger.error(f"Supabase select {table}: {r.status_code} {r.text[:200]}")
+    except Exception as e:
+        logger.error(f"Supabase select {table} error: {e}")
+    return None
+
+
+def sb_insert(table, row):
+    """Returns 'ok', 'dup' (unique violation) or 'error'."""
+    try:
+        r = requests.post(_sb_url(table), headers=HEADERS, json=row, timeout=8)
+        if r.status_code in (200, 201):
+            return "ok"
+        if r.status_code == 409:
+            return "dup"
+        logger.error(f"Supabase insert {table}: {r.status_code} {r.text[:200]}")
+    except Exception as e:
+        logger.error(f"Supabase insert {table} error: {e}")
+    return "error"
+
+
+def sb_patch(table, params, data):
+    try:
+        r = requests.patch(_sb_url(table), headers=HEADERS, params=params, json=data, timeout=8)
+        if r.status_code in (200, 204):
+            return True
+        logger.error(f"Supabase patch {table}: {r.status_code} {r.text[:200]}")
+    except Exception as e:
+        logger.error(f"Supabase patch {table} error: {e}")
+    return False
+
+
+def sb_delete(table, params):
+    try:
+        r = requests.delete(_sb_url(table), headers=HEADERS, params=params, timeout=8)
+        if r.status_code in (200, 204):
+            return True
+        logger.error(f"Supabase delete {table}: {r.status_code} {r.text[:200]}")
+    except Exception as e:
+        logger.error(f"Supabase delete {table} error: {e}")
+    return False
+
 
 def request_targets():
     if REQUEST_CHAT_ID:
@@ -1263,8 +1489,53 @@ def is_admin(user_id, chat_id):
         return False
 
 
-def submit_request(user, chat, name_raw, reply_to=None, thread=None):
-    """Validate + forward a request to the admins. Returns True if it was submitted."""
+def request_key(tmdb, name):
+    """Same title → same key. TMDB picks use their id; typed names use the cleaned name."""
+    if tmdb:
+        return f"{tmdb['kind']}{tmdb['id']}"
+    return "n:" + re.sub(r'\s+', ' ', clean_title(name).lower())[:60]
+
+
+def cleanup_old_requests():
+    """Drop requests nobody answered for REQUEST_TTL_DAYS (runs at most once an hour)."""
+    now = time.time()
+    if now - _LAST_CLEANUP[0] < 3600:
+        return
+    _LAST_CLEANUP[0] = now
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=REQUEST_TTL_DAYS)).isoformat()
+    sb_delete(REQ_TABLE, {"created_at": f"lt.{cutoff}"})
+
+
+def admin_request_text(row, count, latest=None, status=None):
+    """The admin message is rebuilt from database data every time — no text parsing."""
+    year = f" ({esc(row['year'])})" if row.get("year") else ""
+    kind = row.get("kind")
+    kind_label = {"m": "Movie", "t": "Series"}.get(kind, "Typed name (no TMDB match)")
+
+    lines = ["<b>New Movie Request</b>", "",
+             f"Movie: {esc(row.get('title'))}{year}",
+             f"Type: {kind_label}"]
+    if kind in ("m", "t") and row.get("tmdb_id"):
+        path = "tv" if kind == "t" else "movie"
+        lines.append(f"TMDB: https://www.themoviedb.org/{path}/{row['tmdb_id']}")
+    lines.append(f"Requests: <b>{count}</b>")
+    if latest:
+        lines.append(f"Latest: {esc(latest)}")
+    if status:
+        lines += ["", f"<b>{status}</b>"]
+    return "\n".join(lines)
+
+
+def admin_markup(anchor_id):
+    return {"inline_keyboard": [[
+        btn("Added", f"ra|ok|{anchor_id}", style="success"),
+        btn("Not Available", f"ra|no|{anchor_id}", style="danger"),
+    ]]}
+
+
+def submit_request(user, chat, name_raw, reply_to=None, thread=None, tmdb=None):
+    """Save the request and make sure the admins know. Returns True if it was saved.
+    `tmdb` = a confirmed TMDB pick (from tmdb_detail); without it the typed name is used."""
     chat_id = chat["id"]
     in_group = is_group_chat(chat)
     uid = user.get("id")
@@ -1273,7 +1544,7 @@ def submit_request(user, chat, name_raw, reply_to=None, thread=None):
         mid = send_message(chat_id, text, buttons, reply_to=reply_to, thread=thread)
         autodelete_in_groups(chat_id, mid, in_group)
 
-    name = clean_request_name(name_raw)
+    name = clean_request_name(tmdb["title"] if tmdb else name_raw)
     norm = clean_title(name).lower()
 
     if len(norm) < 2:
@@ -1281,70 +1552,220 @@ def submit_request(user, chat, name_raw, reply_to=None, thread=None):
         return False
 
     # already in the library? send them there instead of bothering the admins
-    q_text, _, _ = parse_query(name)
-    query = safe_query(q_text)
-    if query and get_all_results(query):
-        say(f"<b>{esc(name)}</b> pehle se available hai!",
-            {"inline_keyboard": [[btn("Show Results", f"s|{query}", style=STYLE_CONTROL)]]})
-        return False
+    if tmdb:
+        probes = title_variants(tmdb.get("search_names") or [name])
+        show_cb = f"tm|{tmdb['kind']}|{tmdb['id']}"
+    else:
+        probes = [safe_query(parse_query(name)[0])]
+        show_cb = None
+    for p in probes:
+        if p and get_all_results(p):
+            say(f"<b>{esc(name)}</b> pehle se available hai!",
+                {"inline_keyboard": [[btn("Show Results", show_cb or f"s|{p}", style=STYLE_CONTROL)]]})
+            return False
 
     targets = request_targets()
     if not targets:
         say("Request system abhi set nahi hai. Admin se contact karo.")
         return False
 
-    now = time.time()
-    recent = [t for t in REQUEST_LOG.get(uid, []) if now - t < 86400]
-    if len(recent) >= REQUEST_LIMIT_PER_DAY:
+    cleanup_old_requests()
+    key = request_key(tmdb, name)
+    cols = "id,user_id,title,year,kind,tmdb_id,admin_chat,admin_msg"
+
+    rows = sb_select(REQ_TABLE, {"select": cols, "req_key": f"eq.{key}", "order": "id.asc", "limit": 1000})
+    if rows is None:
+        say("Request abhi save nahi ho paayi. Thodi der baad dobara try karo.")
+        return False
+
+    if any(r.get("user_id") == uid for r in rows):
+        say(f"<b>{esc(name)}</b> ki request aap pehle hi kar chuke ho. Add hote hi bata denge.")
+        return False
+
+    since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    mine = sb_select(REQ_TABLE, {"select": "id", "user_id": f"eq.{uid}", "created_at": f"gte.{since}",
+                                 "limit": REQUEST_LIMIT_PER_DAY})
+    if mine is None:
+        say("Request abhi save nahi ho paayi. Thodi der baad dobara try karo.")
+        return False
+    if len(mine) >= REQUEST_LIMIT_PER_DAY:
         say(f"Aaj ki limit ({REQUEST_LIMIT_PER_DAY} requests) poori ho gayi. Kal dobara try karo.")
         return False
 
-    if now - RECENT_REQ.get(norm, 0) < 86400:
-        say(f"<b>{esc(name)}</b> ki request pehle se submit hai. Add hote hi bata denge.")
+    status = sb_insert(REQ_TABLE, {
+        "req_key": key,
+        "kind": tmdb["kind"] if tmdb else "n",
+        "tmdb_id": tmdb["id"] if tmdb else None,
+        "title": name,
+        "year": (tmdb.get("year") or None) if tmdb else None,
+        "user_id": uid,
+        "chat_id": chat_id,
+        "user_name": (user.get("first_name") or "User")[:40],
+        "username": user.get("username"),
+    })
+    if status == "dup":
+        say(f"<b>{esc(name)}</b> ki request aap pehle hi kar chuke ho. Add hote hi bata denge.")
+        return False
+    if status != "ok":
+        say("Request abhi save nahi ho paayi. Thodi der baad dobara try karo.")
         return False
 
-    by = esc(user.get("first_name", "User"))
+    rows = sb_select(REQ_TABLE, {"select": cols, "req_key": f"eq.{key}", "order": "id.asc", "limit": 1000})
+    if not rows:
+        say("Request abhi save nahi ho paayi. Thodi der baad dobara try karo.")
+        return False
+
+    mine_row = next((r for r in rows if r.get("user_id") == uid), None)
+    anchor = rows[0]
+    count = len(rows)
+
+    by = user.get("first_name", "User")
     if user.get("username"):
-        by += f" @{esc(user['username'])}"
+        by += f" @{user['username']}"
     origin = chat.get("title") or ("Group" if in_group else "Private chat")
+    latest = f"{by} ({uid}) · {origin}"
 
-    admin_text = (
-        "<b>New Movie Request</b>\n\n"
-        f"Movie: {esc(name)}\n"
-        f"By: {esc(user.get('first_name', 'User'))} ({uid})"
-        + (f" @{esc(user['username'])}" if user.get("username") else "") + "\n"
-        f"From: {esc(origin)}"
-    )
-    markup = {"inline_keyboard": [[
-        btn("Added", f"ra|ok|{uid}|{chat_id}", style="success"),
-        btn("Not Available", f"ra|no|{uid}|{chat_id}", style="danger"),
-    ]]}
+    text = admin_request_text(anchor, count, latest)
+    markup = admin_markup(anchor["id"])
 
-    delivered = False
-    for target in targets:
-        if send_message(target, admin_text, markup):
-            delivered = True
+    if anchor.get("admin_msg"):
+        # someone already asked → keep ONE admin message, just refresh its counter
+        tg("editMessageText", chat_id=anchor["admin_chat"], message_id=anchor["admin_msg"],
+           text=text, parse_mode="HTML", reply_markup=json.dumps(markup))
+    else:
+        first = None
+        for target in targets:
+            mid = send_message(target, text, markup)
+            if mid and first is None:
+                first = (target, mid)
 
-    if not delivered:
-        say("Request bhej nahi paya. Thodi der baad dobara try karo.")
-        return False
+        if not first:       # admins could not be reached → undo, so the user can simply retry
+            if mine_row:
+                sb_delete(REQ_TABLE, {"id": f"eq.{mine_row['id']}"})
+            say("Request bhej nahi paya. Thodi der baad dobara try karo.")
+            return False
 
-    recent.append(now)
-    REQUEST_LOG[uid] = recent
-    RECENT_REQ[norm] = now
-    if len(RECENT_REQ) > 2000:
-        for k in [k for k, ts in RECENT_REQ.items() if now - ts > 86400]:
-            RECENT_REQ.pop(k, None)
-    if len(REQUEST_LOG) > 2000:
-        for k in [k for k, v in REQUEST_LOG.items() if not any(now - t < 86400 for t in v)]:
-            REQUEST_LOG.pop(k, None)
+        sb_patch(REQ_TABLE, {"id": f"eq.{anchor['id']}"}, {"admin_chat": first[0], "admin_msg": first[1]})
 
-    say(f"<b>Request submit ho gayi</b>\n\n{esc(name)}\n\nAdd hote hi aapko bata denge.")
+    year = f" ({esc(anchor['year'])})" if anchor.get("year") else ""
+    reply = f"<b>Request submit ho gayi</b>\n\n{esc(name)}{year}\n\nAdd hote hi aapko bata denge."
+    if count > 1:
+        reply += f"\n\n{count - 1} aur log bhi isi ka wait kar rahe hain."
+    say(reply)
     return True
 
 
+# ---------------- notifying the requesters ----------------
+
+def request_notice(row, ok):
+    """Hindi + English message for one requester (and the button that goes with it)."""
+    title = esc(row.get("title") or "Movie")
+    year = f" ({esc(row['year'])})" if row.get("year") else ""
+
+    if ok:
+        text = (f"✅ <b>{title}</b>{year} अब उपलब्ध है!\nनीचे दिया बटन दबाकर देखें।\n\n"
+                f"✅ <b>{title}</b>{year} is now available!\nTap the button below to get it.")
+        if row.get("kind") in ("m", "t") and row.get("tmdb_id"):
+            cb = f"tm|{row['kind']}|{row['tmdb_id']}"
+        else:
+            cb = f"s|{safe_query(row.get('title') or '')}"
+        return text, {"inline_keyboard": [[btn("अभी खोजें · Search Now", cb, style=STYLE_CONTROL)]]}
+
+    text = (f"❌ माफ़ कीजिए, <b>{title}</b>{year} अभी उपलब्ध नहीं है। "
+            f"कुछ दिन बाद दोबारा request कर सकते हैं।\n\n"
+            f"❌ Sorry, <b>{title}</b>{year} isn't available right now. "
+            f"You can request it again in a few days.")
+    return text, None
+
+
+def finish_request(rows, ok, admin_name, admin_chat, admin_msg, key):
+    """Tell every requester, delete their rows one by one, then close the admin message.
+    Runs in a background thread; safe to re-run because finished rows are already gone."""
+    try:
+        notified = 0
+        failed_in_group = {}      # group chat id → rows whose DM could not be delivered
+        text, markup = request_notice(rows[0], ok)    # same title for everybody who asked
+
+        for r in rows:
+            if send_message(r["user_id"], text, markup):
+                notified += 1
+            elif (r.get("chat_id") or 0) < 0:
+                failed_in_group.setdefault(r["chat_id"], []).append(r)
+            sb_delete(REQ_TABLE, {"id": f"eq.{r['id']}"})
+            time.sleep(0.05)
+
+        # people who never started the bot in DM → one tag message in the group they asked from
+        for gid, grp in failed_in_group.items():
+            mentions = ", ".join(
+                f"<a href='tg://user?id={r['user_id']}'>{esc(r.get('user_name') or 'User')}</a>" for r in grp)
+            mid = send_message(gid, f"{mentions}\n\n{text}", markup)
+            autodelete_in_groups(gid, mid, True)
+            if mid:
+                notified += len(grp)
+
+        label = "Added" if ok else "Not available"
+        status = f"Status: {label} by {esc(admin_name)} · {notified}/{len(rows)} users notified"
+        tg("editMessageText", chat_id=admin_chat, message_id=admin_msg, parse_mode="HTML",
+           text=admin_request_text(rows[0], len(rows), status=status))
+    except Exception as e:
+        logger.error(f"finish_request error: {e}")
+    finally:
+        PROCESSING.discard(key)
+
+
 def handle_request_action(q, msg, data, ans):
-    """Admin pressed [Added] / [Not Available] on a request message. Fully stateless."""
+    """Admin pressed [Added] / [Not Available]. Data = ra|ok|<anchor row id>."""
+    parts = data.split("|")
+    if len(parts) == 4:                 # button from before Part B
+        handle_legacy_request_action(q, msg, data, ans)
+        return
+
+    try:
+        _, action, aid = parts
+        aid = int(aid)
+    except Exception:
+        ans()
+        return
+
+    admin_chat = msg["chat"]["id"]
+    admin = q["from"]
+
+    if not is_admin(admin["id"], admin_chat):
+        ans("Sirf admin ye kar sakte hain.", alert=True)
+        return
+
+    anchor = sb_select(REQ_TABLE, {"select": "req_key", "id": f"eq.{aid}", "limit": 1})
+    if anchor is None:
+        ans("Database abhi busy hai. Thodi der baad dobara dabao.", alert=True)
+        return
+    if not anchor:
+        ans("Ye request pehle hi handle ho chuki hai.", alert=True)
+        edit_markup(admin_chat, msg["message_id"], {"inline_keyboard": []})
+        return
+
+    key = anchor[0]["req_key"]
+    if key in PROCESSING:
+        ans("Ye abhi process ho rahi hai...")
+        return
+
+    rows = sb_select(REQ_TABLE, {"select": "*", "req_key": f"eq.{key}", "order": "id.asc", "limit": 1000})
+    if rows is None:
+        ans("Database abhi busy hai. Thodi der baad dobara dabao.", alert=True)
+        return
+    if not rows:
+        ans("Ye request pehle hi handle ho chuki hai.", alert=True)
+        return
+
+    PROCESSING.add(key)
+    ans(f"{len(rows)} user(s) ko bata rahe hain...")
+    threading.Thread(
+        target=finish_request,
+        args=(rows, action == "ok", admin.get("first_name", "Admin"), admin_chat, msg["message_id"], key),
+        daemon=True).start()
+
+
+def handle_legacy_request_action(q, msg, data, ans):
+    """Admin buttons sent before Part B (ra|ok|<user>|<chat>) keep working."""
     try:
         _, action, uid, origin = data.split("|", 3)
         uid, origin = int(uid), int(origin)
@@ -1373,22 +1794,15 @@ def handle_request_action(q, msg, data, ans):
        parse_mode="HTML")
     ans("Done. User ko bata diya jaayega.")
 
-    if ok:
-        search_q = safe_query(parse_query(name)[0])
-        body = f"<b>{esc(name)}</b> ab available hai!\nNeeche button dabao aur search karo."
-        markup = {"inline_keyboard": [[btn("Search Now", f"s|{search_q}", style=STYLE_CONTROL)]]}
-    else:
-        body = (f"Sorry, <b>{esc(name)}</b> abhi available nahi hai.\n"
-                "Jaise hi mili, hum add kar denge.")
-        markup = None
+    row = {"title": name, "kind": "n", "user_id": uid, "chat_id": origin, "user_name": req_name}
+    body, markup = request_notice(row, ok)
 
     if send_message(uid, body, markup):
         return
 
-    # user never started the bot in DM → tell them in the group they asked from
     if origin < 0:
         mention = f"<a href='tg://user?id={uid}'>{esc(req_name)}</a>"
-        mid = send_message(origin, f"{mention}, {body}", markup)
+        mid = send_message(origin, f"{mention}\n\n{body}", markup)
         autodelete_in_groups(origin, mid, True)
 
 
@@ -1419,7 +1833,14 @@ def handle_message(msg):
 
     m = re.match(r'^/(?:request|req)(?:@\w+)?(?:\s+(.*))?$', text, re.I | re.S)
     if m:
-        submit_request(user, chat, m.group(1) or "", reply_to=reply_to, thread=thread)
+        name = clean_request_name(m.group(1) or "")
+        q_text = parse_query(name)[0] if name else ""
+        # not in the library yet and TMDB knows it → let the user confirm the exact title first
+        if (len(clean_title(name)) >= 2 and not get_all_results(safe_query(q_text))
+                and tmdb_candidates(q_text, n=1)):
+            send_not_found(chat_id, q_text, name, True, in_group, reply_to, thread)
+        else:
+            submit_request(user, chat, name, reply_to=reply_to, thread=thread)
         return
 
     handle_search(msg, text)
@@ -1553,7 +1974,54 @@ def handle_callback(q):
             else:
                 send_message(chat_id, "Is naam se koi file nahi mili.", reply_to=reply_to, thread=thread)
 
-        # ---------- "Request This Movie" ----------
+        # ---------- TMDB option picked: "yahi meri movie hai" ----------
+        elif data.startswith("tm|"):
+            ans()
+            try:
+                _, kind, tid = data.split("|")
+                tid = int(tid)
+            except Exception:
+                return
+
+            reply_to = (msg.get("reply_to_message") or {}).get("message_id") if in_group else None
+            info = tmdb_detail(kind, tid)
+            if not info:
+                send_message(chat_id, "TMDB se details nahi mil paayi. Thodi der baad try karo.",
+                             reply_to=reply_to, thread=thread)
+                return
+
+            delivered = False
+            for name in title_variants(info["search_names"]):
+                if deliver_results(chat_id, name, (None, None), reply_to, thread, in_group, tmdb=info):
+                    delivered = True
+                    break
+
+            if not delivered:
+                offer_request(chat_id, info, reply_to, thread, in_group)
+
+            tg("deleteMessage", chat_id=chat_id, message_id=message_id)
+
+        # ---------- Request button on a TMDB-confirmed title ----------
+        elif data.startswith("rt|"):
+            ans()
+            try:
+                _, kind, tid = data.split("|")
+                tid = int(tid)
+            except Exception:
+                return
+
+            reply_to = (msg.get("reply_to_message") or {}).get("message_id") if in_group else None
+            info = tmdb_detail(kind, tid)
+            if not info:
+                send_message(chat_id, "TMDB se details nahi mil paayi. Thodi der baad try karo.",
+                             reply_to=reply_to, thread=thread)
+                return
+
+            if submit_request(q["from"], chat, info["title"], reply_to=reply_to,
+                              thread=thread, tmdb=info):
+                tg("deleteMessage", chat_id=chat_id, message_id=message_id)
+
+        # ---------- "Request This Movie" (name exactly as the user typed it) ----------
         elif data.startswith("rq|"):
             ans()
             reply_to = (msg.get("reply_to_message") or {}).get("message_id") if in_group else None

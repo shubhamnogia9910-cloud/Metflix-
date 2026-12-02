@@ -1,5 +1,5 @@
 """
-Metflix Bot  —  PHASE 3 + REQUEST FLOW (PART A + B)
+Metflix Bot  —  PHASE 3 + REQUEST FLOW (PART A + B + C/D)
 -----------------------------------------------
 ✔ Fuzzy search: typo-tolerant "Did you mean" buttons (DB probes + difflib, TMDB fallback)
 ✔ One-tap suggestions → results
@@ -23,6 +23,14 @@ NEW in Part B  (requests live in Supabase, table `movie_requests`)
 ✔ A request row is deleted right after its user is notified (60-day auto-expiry as backup)
 ✔ /request <name> now confirms through TMDB first, so requests merge by TMDB id
 ✔ Old admin buttons (before Part B) keep working
+
+NEW in Part C/D  (auto-notify)
+✔ Upload a movie to the storage channel → every pending request it matches is flagged
+✔ After 5 quiet minutes (so all qualities can be uploaded) everybody who asked gets the
+  Hindi + English "now available" message with their group tagged if their DM is closed
+✔ Admin message shows the movie name as tap-to-copy text; [Added] stays as a manual override
+✔ Search cache never keeps an empty result and is cleared on every upload
+✔ Messages are English + a short Hinglish line
 
 Env vars: BOT_TOKEN, BOT_USERNAME, SITE_URL, STORAGE_CHANNELS,
           FORCE_CHANNEL_IDS, FORCE_GROUP_IDS, FORCE_CHANNEL_USERNAME,
@@ -334,9 +342,8 @@ def join_buttons(user_id, not_joined=None):
 
 LOCKED_TEXT = (
     "<b>Access Locked</b>\n\n"
-    "Movies & series unlock karne ke liye neeche diye channel join karo, "
-    "phir <b>Verify</b> dabao.\n\n"
-    "Join karte hi unlimited movies aapke liye open ho jaayengi."
+    "Join the channel(s) below, then tap <b>Verify</b> to unlock movies & series.\n"
+    "Neeche diye channel join karo, phir <b>Verify</b> dabao."
 )
 
 
@@ -576,7 +583,8 @@ def get_all_results(query):
             seen.add(key)
             unique.append(m)
 
-    _cache_put(query, unique)
+    if unique:                      # an empty answer must not stick: the file may arrive in a minute
+        _cache_put(query, unique)
     return unique
 
 
@@ -1070,11 +1078,13 @@ def send_many(target_chat, items, group_chat=None):
     if sent == 0:
         if group_chat and BOT_USERNAME:
             send_message(group_chat,
-                         "Files DM me nahi bhej paya. Pehle bot ko Start karo, phir dobara try karo.",
+                         "Couldn't DM you the files. Please start the bot first, then try again.\n"
+                         "Files DM me nahi bhej paya. Pehle bot ko Start karo.",
                          {"inline_keyboard": [[btn("Start Bot", url=f"https://t.me/{BOT_USERNAME}?start=1",
                                                    style=STYLE_CONTROL)]]})
         else:
-            send_message(target_chat, "Files send nahi ho paayi. Thodi der baad try karo.")
+            send_message(target_chat, "Couldn't send the files. Please try again in a while.\n"
+                                    "Files send nahi ho paayi, thodi der baad try karo.")
         return
 
     send_message(target_chat, f"<b>{sent}</b> / {len(items)} files successfully sent.")
@@ -1136,6 +1146,7 @@ def insert_movie(title, message_id, caption, channel_id, file_id):
         if res.status_code in [200, 201]:
             INSERTED_IDS.add(cache_key)
             logger.info(f"Inserted {table} → {message_id}")
+            return clean_title_str
         else:
             logger.error(f"Insert failed {table} → {res.text}")
 
@@ -1217,12 +1228,14 @@ def requester_id(message):
 # =========================================================
 
 HELP_TEXT = (
-    "<b>Kaise use karein</b>\n\n"
-    "Movie ya series ka naam type karo.\n"
-    "Filter bhi laga sakte ho: <code>Jailer 2 1080p Hindi</code>\n"
-    "Spelling galat ho to bot khud suggestion dega.\n\n"
-    "Nahi mili? <code>/request movie naam</code> bhejo, add hote hi bata denge.\n\n"
-    "Group me: <code>/search naam</code> ya bot ko mention karo."
+    "<b>How to use</b>\n\n"
+    "Type a movie or series name.\n"
+    "Filters work too: <code>Jailer 2 1080p Hindi</code>\n"
+    "Wrong spelling? The bot suggests the right one.\n\n"
+    "Not found? Send <code>/request movie name</code> and we'll tell you once it's added.\n\n"
+    "In groups: <code>/search name</code> or mention the bot.\n\n"
+    "<b>Kaise use karein</b>\n"
+    "Movie ka naam type karo. Nahi mili to <code>/request naam</code> bhejo, add hote hi bata denge."
 )
 
 
@@ -1246,15 +1259,16 @@ def handle_start(chat_id, user, text, reply_to=None, thread=None):
     name = esc(user.get("first_name", "User"))
     welcome = (
         f"<b>Welcome {name}!</b>\n\n"
-        "Latest movies & series yahan milengi.\n"
-        "Bas movie ka naam type karo, result turant paao.\n\n"
+        "Latest movies & series are right here. Just type a movie name and get results instantly.\n"
+        "Bas movie ka naam type karo, result turant milega.\n\n"
         "<i>Fast Search  •  Instant Access  •  Private Delivery</i>\n\n"
         "Example: <code>Pushpa</code>, <code>KGF 1080p</code>, <code>Animal Hindi</code>"
     )
 
     not_joined = get_not_joined_chats(user_id)
     if not_joined:
-        welcome += "\n\nStart karne se pehle neeche diye channels join kar lo."
+        welcome += ("\n\nPlease join the channels below before you start.\n"
+                    "Start karne se pehle neeche diye channels join kar lo.")
         send_message(chat_id, welcome, join_buttons(user_id, not_joined),
                      reply_to=reply_to, thread=thread)
     else:
@@ -1275,7 +1289,8 @@ def deliver_results(chat_id, q_text, filters, reply_to, thread, in_group, tmdb=N
 
     if not total and (filters[0] or filters[1]):          # filters too strict → drop them
         wanted = " ".join(x for x in filters if x)
-        note = f"{wanted} wali file nahi mili, saari files dikha raha hu."
+        note = (f"No {wanted} file found, showing all files instead.\n"
+                f"{wanted} wali file nahi mili, saari files dikha raha hu.")
         state = DEFAULT_STATE
         page, total, qualities, langs = get_view(query, 0, state)
 
@@ -1324,17 +1339,19 @@ def send_not_found(chat_id, q_text, shown_text, explicit, in_group, reply_to, th
     rows += [[btn(tmdb_label(c), f"tm|{c['kind']}|{c['id']}", style=STYLE_FILE)] for c in cands]
 
     if cands:
-        rows.append([btn("Inme nahi hai? Jo likha wahi request karo", f"rq|{q}",
+        rows.append([btn("Not listed? Request as typed", f"rq|{q}",
                          style=STYLE_CONTROL)])
     else:
         rows.append([btn("Request This Movie", f"rq|{q}", style=STYLE_CONTROL)])
     rows.append([btn("Close", "close", style=STYLE_NAV)])
 
     if sug or cands:
-        text = "<b>Not found</b>\n\nKya inme se aapki movie hai? Ek chuno:"
+        text = ("<b>Not found</b>\n\nIs your movie one of these? Pick one:\n"
+                "Kya inme se aapki movie hai? Ek chuno:")
     else:
         text = ("<b>No Results Found</b>\n\n"
                 f"You searched: <code>{esc(shown_text[:100])}</code>\n\n"
+                "Check the spelling, or submit a request below.\n"
                 "Spelling check karo, ya neeche se request submit karo.")
 
     msg_id = send_message(chat_id, text, {"inline_keyboard": rows}, reply_to=reply_to, thread=thread)
@@ -1350,8 +1367,8 @@ def offer_request(chat_id, info, reply_to, thread, in_group):
         rating = ""
 
     caption = (f"<b>{esc(info['title'])}</b>{year}{rating}\n\n"
-               "Ye abhi hamare database me nahi hai.\n"
-               "Request kar do, add hote hi aapko bata denge.")
+               "This isn't in our database yet. Request it and we'll tell you once it's added.\n"
+               "Ye abhi database me nahi hai. Request kar do, add hote hi bata denge.")
     markup = {"inline_keyboard": [
         [btn("Request This Movie", f"rt|{info['kind']}|{info['id']}", style=STYLE_CONTROL)],
         [btn("Close", "close", style=STYLE_NAV)],
@@ -1380,7 +1397,8 @@ def handle_search(msg, text):
 
     if not query_text:
         if explicit:
-            send_message(chat_id, "Movie ka naam bhi likho, jaise: <code>/search Jailer 2</code>",
+            send_message(chat_id, "Please type a movie name, e.g. <code>/search Jailer 2</code>\n"
+                         "Movie ka naam bhi likho.",
                          reply_to=reply_to, thread=thread)
         return
 
@@ -1513,7 +1531,7 @@ def admin_request_text(row, count, latest=None, status=None):
     kind_label = {"m": "Movie", "t": "Series"}.get(kind, "Typed name (no TMDB match)")
 
     lines = ["<b>New Movie Request</b>", "",
-             f"Movie: {esc(row.get('title'))}{year}",
+             f"Movie: <code>{esc(row.get('title'))}</code>{year}",
              f"Type: {kind_label}"]
     if kind in ("m", "t") and row.get("tmdb_id"):
         path = "tv" if kind == "t" else "movie"
@@ -1521,6 +1539,9 @@ def admin_request_text(row, count, latest=None, status=None):
     lines.append(f"Requests: <b>{count}</b>")
     if latest:
         lines.append(f"Latest: {esc(latest)}")
+    if not status:
+        lines += ["", "Tap the name to copy it. Upload the movie with this name in the caption "
+                      "and everybody who asked is notified automatically."]
     if status:
         lines += ["", f"<b>{status}</b>"]
     return "\n".join(lines)
@@ -1548,7 +1569,8 @@ def submit_request(user, chat, name_raw, reply_to=None, thread=None, tmdb=None):
     norm = clean_title(name).lower()
 
     if len(norm) < 2:
-        say("Movie ka naam bhi likho, jaise: <code>/request Jailer 2</code>")
+        say("Please type a movie name, e.g. <code>/request Jailer 2</code>\n"
+            "Movie ka naam bhi likho.")
         return False
 
     # already in the library? send them there instead of bothering the admins
@@ -1560,13 +1582,14 @@ def submit_request(user, chat, name_raw, reply_to=None, thread=None, tmdb=None):
         show_cb = None
     for p in probes:
         if p and get_all_results(p):
-            say(f"<b>{esc(name)}</b> pehle se available hai!",
+            say(f"<b>{esc(name)}</b> is already available!\n(pehle se available hai)",
                 {"inline_keyboard": [[btn("Show Results", show_cb or f"s|{p}", style=STYLE_CONTROL)]]})
             return False
 
     targets = request_targets()
     if not targets:
-        say("Request system abhi set nahi hai. Admin se contact karo.")
+        say("The request system isn't set up yet. Please contact the admin.\n"
+            "Request system abhi set nahi hai.")
         return False
 
     cleanup_old_requests()
@@ -1575,21 +1598,25 @@ def submit_request(user, chat, name_raw, reply_to=None, thread=None, tmdb=None):
 
     rows = sb_select(REQ_TABLE, {"select": cols, "req_key": f"eq.{key}", "order": "id.asc", "limit": 1000})
     if rows is None:
-        say("Request abhi save nahi ho paayi. Thodi der baad dobara try karo.")
+        say("Couldn't save your request right now. Please try again shortly.\n"
+            "Request abhi save nahi ho paayi, thodi der baad try karo.")
         return False
 
     if any(r.get("user_id") == uid for r in rows):
-        say(f"<b>{esc(name)}</b> ki request aap pehle hi kar chuke ho. Add hote hi bata denge.")
+        say(f"You've already requested <b>{esc(name)}</b>. We'll tell you once it's added.\n"
+            "Aap ye request pehle hi kar chuke ho.")
         return False
 
     since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     mine = sb_select(REQ_TABLE, {"select": "id", "user_id": f"eq.{uid}", "created_at": f"gte.{since}",
                                  "limit": REQUEST_LIMIT_PER_DAY})
     if mine is None:
-        say("Request abhi save nahi ho paayi. Thodi der baad dobara try karo.")
+        say("Couldn't save your request right now. Please try again shortly.\n"
+            "Request abhi save nahi ho paayi, thodi der baad try karo.")
         return False
     if len(mine) >= REQUEST_LIMIT_PER_DAY:
-        say(f"Aaj ki limit ({REQUEST_LIMIT_PER_DAY} requests) poori ho gayi. Kal dobara try karo.")
+        say(f"Daily limit reached ({REQUEST_LIMIT_PER_DAY} requests). Please try again tomorrow.\n"
+            "Aaj ki limit poori ho gayi, kal dobara try karo.")
         return False
 
     status = sb_insert(REQ_TABLE, {
@@ -1604,15 +1631,19 @@ def submit_request(user, chat, name_raw, reply_to=None, thread=None, tmdb=None):
         "username": user.get("username"),
     })
     if status == "dup":
-        say(f"<b>{esc(name)}</b> ki request aap pehle hi kar chuke ho. Add hote hi bata denge.")
+        say(f"You've already requested <b>{esc(name)}</b>. We'll tell you once it's added.\n"
+            "Aap ye request pehle hi kar chuke ho.")
         return False
     if status != "ok":
-        say("Request abhi save nahi ho paayi. Thodi der baad dobara try karo.")
+        say("Couldn't save your request right now. Please try again shortly.\n"
+            "Request abhi save nahi ho paayi, thodi der baad try karo.")
         return False
 
+    invalidate_pending()
     rows = sb_select(REQ_TABLE, {"select": cols, "req_key": f"eq.{key}", "order": "id.asc", "limit": 1000})
     if not rows:
-        say("Request abhi save nahi ho paayi. Thodi der baad dobara try karo.")
+        say("Couldn't save your request right now. Please try again shortly.\n"
+            "Request abhi save nahi ho paayi, thodi der baad try karo.")
         return False
 
     mine_row = next((r for r in rows if r.get("user_id") == uid), None)
@@ -1642,15 +1673,19 @@ def submit_request(user, chat, name_raw, reply_to=None, thread=None, tmdb=None):
         if not first:       # admins could not be reached → undo, so the user can simply retry
             if mine_row:
                 sb_delete(REQ_TABLE, {"id": f"eq.{mine_row['id']}"})
-            say("Request bhej nahi paya. Thodi der baad dobara try karo.")
+            say("Couldn't send your request. Please try again shortly.\n"
+                "Request bhej nahi paya, thodi der baad try karo.")
             return False
 
         sb_patch(REQ_TABLE, {"id": f"eq.{anchor['id']}"}, {"admin_chat": first[0], "admin_msg": first[1]})
 
     year = f" ({esc(anchor['year'])})" if anchor.get("year") else ""
-    reply = f"<b>Request submit ho gayi</b>\n\n{esc(name)}{year}\n\nAdd hote hi aapko bata denge."
+    reply = (f"<b>Request submitted ✅</b>\nRequest submit ho gayi.\n\n{esc(name)}{year}\n\n"
+             "We'll notify you here as soon as it's added.\nAdd hote hi bata denge.")
     if count > 1:
-        reply += f"\n\n{count - 1} aur log bhi isi ka wait kar rahe hain."
+        others = count - 1
+        reply += (f"\n\n{others} more {'person is' if others == 1 else 'people are'} waiting for this too.\n"
+                  f"{others} aur log bhi wait kar rahe hain.")
     say(reply)
     return True
 
@@ -1703,13 +1738,18 @@ def finish_request(rows, ok, admin_name, admin_chat, admin_msg, key):
             if mid:
                 notified += len(grp)
 
-        label = "Added" if ok else "Not available"
-        status = f"Status: {label} by {esc(admin_name)} · {notified}/{len(rows)} users notified"
-        tg("editMessageText", chat_id=admin_chat, message_id=admin_msg, parse_mode="HTML",
-           text=admin_request_text(rows[0], len(rows), status=status))
+        if admin_name is None:
+            status = f"Status: Added automatically (upload detected) · {notified}/{len(rows)} users notified"
+        else:
+            label = "Added" if ok else "Not available"
+            status = f"Status: {label} by {esc(admin_name)} · {notified}/{len(rows)} users notified"
+        if admin_chat and admin_msg:
+            tg("editMessageText", chat_id=admin_chat, message_id=admin_msg, parse_mode="HTML",
+               text=admin_request_text(rows[0], len(rows), status=status))
     except Exception as e:
         logger.error(f"finish_request error: {e}")
     finally:
+        invalidate_pending()
         PROCESSING.discard(key)
 
 
@@ -1731,33 +1771,33 @@ def handle_request_action(q, msg, data, ans):
     admin = q["from"]
 
     if not is_admin(admin["id"], admin_chat):
-        ans("Sirf admin ye kar sakte hain.", alert=True)
+        ans("Only admins can do this.\nSirf admin ye kar sakte hain.", alert=True)
         return
 
     anchor = sb_select(REQ_TABLE, {"select": "req_key", "id": f"eq.{aid}", "limit": 1})
     if anchor is None:
-        ans("Database abhi busy hai. Thodi der baad dobara dabao.", alert=True)
+        ans("Database is busy, please press again shortly.\nDatabase abhi busy hai.", alert=True)
         return
     if not anchor:
-        ans("Ye request pehle hi handle ho chuki hai.", alert=True)
+        ans("This request was already handled.\nYe request pehle hi handle ho chuki hai.", alert=True)
         edit_markup(admin_chat, msg["message_id"], {"inline_keyboard": []})
         return
 
     key = anchor[0]["req_key"]
     if key in PROCESSING:
-        ans("Ye abhi process ho rahi hai...")
+        ans("Already being processed...\nYe abhi process ho rahi hai.")
         return
 
     rows = sb_select(REQ_TABLE, {"select": "*", "req_key": f"eq.{key}", "order": "id.asc", "limit": 1000})
     if rows is None:
-        ans("Database abhi busy hai. Thodi der baad dobara dabao.", alert=True)
+        ans("Database is busy, please press again shortly.\nDatabase abhi busy hai.", alert=True)
         return
     if not rows:
-        ans("Ye request pehle hi handle ho chuki hai.", alert=True)
+        ans("This request was already handled.\nYe request pehle hi handle ho chuki hai.", alert=True)
         return
 
     PROCESSING.add(key)
-    ans(f"{len(rows)} user(s) ko bata rahe hain...")
+    ans(f"Notifying {len(rows)} user(s)...\n{len(rows)} user(s) ko bata rahe hain.")
     threading.Thread(
         target=finish_request,
         args=(rows, action == "ok", admin.get("first_name", "Admin"), admin_chat, msg["message_id"], key),
@@ -1777,7 +1817,7 @@ def handle_legacy_request_action(q, msg, data, ans):
     admin = q["from"]
 
     if not is_admin(admin["id"], admin_chat):
-        ans("Sirf admin ye kar sakte hain.", alert=True)
+        ans("Only admins can do this.\nSirf admin ye kar sakte hain.", alert=True)
         return
 
     text = msg.get("text") or ""
@@ -1792,7 +1832,7 @@ def handle_legacy_request_action(q, msg, data, ans):
     tg("editMessageText", chat_id=admin_chat, message_id=msg["message_id"],
        text=esc(text) + f"\n\n<b>Status: {status}</b> by {esc(admin.get('first_name', 'Admin'))}",
        parse_mode="HTML")
-    ans("Done. User ko bata diya jaayega.")
+    ans("Done. The user will be notified.\nUser ko bata diya jaayega.")
 
     row = {"title": name, "kind": "n", "user_id": uid, "chat_id": origin, "user_name": req_name}
     body, markup = request_notice(row, ok)
@@ -1886,9 +1926,9 @@ def handle_callback(q):
 
         if data == "verify":
             if not get_not_joined_chats(user_id):
-                ans("Verified! Ab movie select karo.", alert=True)
+                ans("Verified! Now pick your movie.\nAb movie select karo.", alert=True)
             else:
-                ans("Abhi tak join nahi kiya. Pehle channel join karo.", alert=True)
+                ans("You haven't joined yet. Please join the channel first.\nAbhi tak join nahi kiya.", alert=True)
             return
 
         # ---------- admin decision on a movie request ----------
@@ -1900,7 +1940,8 @@ def handle_callback(q):
         if in_group:
             owner = requester_id(msg)
             if owner and owner != ANON_ADMIN_ID and owner != user_id:
-                ans("Ye result kisi aur ke liye hai. Apna movie naam type karo.", alert=True)
+                ans("This result belongs to someone else. Type your own movie name.\n"
+                    "Ye result kisi aur ke liye hai.", alert=True)
                 return
 
         # ---------- close ----------
@@ -1917,7 +1958,8 @@ def handle_callback(q):
             page, total, qualities, langs = get_view(query, offset, view_state)
 
             if not page:
-                ans("Is combination me koi file nahi mili." if offset == 0 else "No more files found.",
+                ans("No files for this combination.\nIs combination me koi file nahi mili." if offset == 0
+                    else "No more files found.\nAur files nahi mili.",
                     alert=True)
                 return
 
@@ -1933,7 +1975,8 @@ def handle_callback(q):
                 return
 
             if in_group:
-                send_message(chat_id, "Files aapke DM me bhej raha hu...", thread=thread)
+                send_message(chat_id, "Sending the files to your DM...\nFiles aapke DM me bhej raha hu...",
+                             thread=thread)
 
             target = user_id if in_group else chat_id
             items = [(m["channel_id"], m["message_id"]) for m in page]
@@ -1955,7 +1998,8 @@ def handle_callback(q):
                 mention = f"<a href='tg://user?id={user_id}'>{name}</a>"
                 send_message(
                     chat_id,
-                    f"{mention}, neeche button dabao — movie DM me open hogi.",
+                    f"{mention}, tap the button below and the movie opens in your DM.\n"
+                    "Neeche button dabao, movie DM me open hogi.",
                     {"inline_keyboard": [[btn("Get Movie",
                                               url=f"https://t.me/{BOT_USERNAME}?start=get_{mid}_{cid}",
                                               style=STYLE_CONTROL)]]},
@@ -1972,7 +2016,8 @@ def handle_callback(q):
             if deliver_results(chat_id, label, (None, None), reply_to, thread, in_group):
                 tg("deleteMessage", chat_id=chat_id, message_id=message_id)
             else:
-                send_message(chat_id, "Is naam se koi file nahi mili.", reply_to=reply_to, thread=thread)
+                send_message(chat_id, "No files found for this name.\nIs naam se koi file nahi mili.",
+                             reply_to=reply_to, thread=thread)
 
         # ---------- TMDB option picked: "yahi meri movie hai" ----------
         elif data.startswith("tm|"):
@@ -1986,7 +2031,8 @@ def handle_callback(q):
             reply_to = (msg.get("reply_to_message") or {}).get("message_id") if in_group else None
             info = tmdb_detail(kind, tid)
             if not info:
-                send_message(chat_id, "TMDB se details nahi mil paayi. Thodi der baad try karo.",
+                send_message(chat_id, "Couldn't get details from TMDB. Please try again shortly.\n"
+                                  "TMDB se details nahi mil paayi.",
                              reply_to=reply_to, thread=thread)
                 return
 
@@ -2013,7 +2059,8 @@ def handle_callback(q):
             reply_to = (msg.get("reply_to_message") or {}).get("message_id") if in_group else None
             info = tmdb_detail(kind, tid)
             if not info:
-                send_message(chat_id, "TMDB se details nahi mil paayi. Thodi der baad try karo.",
+                send_message(chat_id, "Couldn't get details from TMDB. Please try again shortly.\n"
+                                  "TMDB se details nahi mil paayi.",
                              reply_to=reply_to, thread=thread)
                 return
 
@@ -2030,7 +2077,7 @@ def handle_callback(q):
 
         # ---------- buttons from the old version (before Phase 2) ----------
         elif data.startswith(("page|", "quality|", "getall|")):
-            ans("Ye purana result hai. Movie ka naam dobara type karo.", alert=True)
+            ans("This is an old result. Please type the movie name again.\nYe purana result hai.", alert=True)
 
         else:
             ans()
@@ -2038,6 +2085,158 @@ def handle_callback(q):
     except Exception as e:
         logger.error(f"Callback error ({data}): {e}")
         ans()
+
+
+# =========================================================
+# 🤖 AUTO-NOTIFY  (an upload that matches a request tells the requesters by itself)
+# =========================================================
+# 1. A file lands in a storage channel → insert_movie() saves it.
+# 2. on_new_upload() checks the pending requests; every request the file belongs to
+#    gets ready_at = now (updated again by each further matching file).
+# 3. When nothing new has matched for AUTO_NOTIFY_QUIET seconds (so 480p / 720p / 1080p of the
+#    same movie can all be uploaded first), sweep_ready_requests() notifies everybody
+#    and deletes their rows.
+# The sweep is triggered three ways, so a Render restart can never lose a notification:
+# a timer after each match, any incoming update (at most once a minute), and GET /tick.
+
+AUTO_NOTIFY_QUIET = 300          # seconds of silence after the last matching upload
+PENDING_TTL = 30                 # seconds the pending-request list stays cached in RAM
+YEAR_RE = re.compile(r'(?<!\d)(19\d{2}|20\d{2})(?!\d)')
+ARTICLES = {"the", "a", "an"}
+_PENDING = {"ts": 0.0, "keys": {}}
+_SWEEP_TIMER = [None]
+_SWEEP_LOCK = threading.Lock()
+_LAST_SWEEP_CHECK = [0.0]
+
+
+def run_bg(fn, *args):
+    threading.Thread(target=fn, args=args, daemon=True).start()
+
+
+def _word_variants(title):
+    """'Spider-Man: No Way Home' → [spiderman no way home] and [spider man no way home]."""
+    out = []
+    for v in (title, re.sub(r'[-–—:.]+', ' ', title)):
+        w = clean_title(v).lower().split()
+        if w and w not in out:
+            out.append(w)
+    return out
+
+
+def _find_run(hay, needle):
+    n = len(needle)
+    for i in range(len(hay) - n + 1):
+        if hay[i:i + n] == needle:
+            return i
+    return -1
+
+
+def upload_matches_request(file_title, req_title, req_year=None):
+    """Does this uploaded file belong to the requested title?
+    Careful on purpose: when unsure it says False, and the admin's [Added] button still works."""
+    f_words = clean_title(file_title or "").lower().split()
+    if not f_words:
+        return False
+    try:
+        ry = int(req_year) if req_year else None
+    except (TypeError, ValueError):
+        ry = None
+
+    for words in _word_variants(req_title or ""):
+        i = _find_run(f_words, words)
+        if i < 0:
+            continue
+        # a one-word title must open the file name (optionally after The/A/An),
+        # otherwise "Sisters" would match "Brothers And Sisters"
+        if len(words) == 1 and not (i == 0 or (i == 1 and f_words[0] in ARTICLES)):
+            continue
+        rest = f_words[:i] + f_words[i + len(words):]
+        years = [int(y) for y in YEAR_RE.findall(" ".join(rest))]
+        near = bool(ry) and any(abs(y - ry) <= 1 for y in years)
+        if len(words) == 1 and len(words[0]) <= 3 and not near:
+            continue                    # "It", "Up": only with a confirming year
+        if ry and years and not near:
+            continue                    # another year → probably a remake or a sequel
+        return True
+    return False
+
+
+def get_pending_requests():
+    """{req_key: first row} of everything still waiting (cached for PENDING_TTL seconds)."""
+    now = time.time()
+    if now - _PENDING["ts"] < PENDING_TTL:
+        return _PENDING["keys"]
+    rows = sb_select(REQ_TABLE, {"select": "req_key,title,year", "order": "id.asc", "limit": 2000})
+    if rows is None:
+        return _PENDING["keys"]         # database hiccup → keep the last known list
+    keys = {}
+    for r in rows:
+        keys.setdefault(r["req_key"], r)
+    _PENDING["ts"], _PENDING["keys"] = now, keys
+    return keys
+
+
+def invalidate_pending():
+    _PENDING["ts"] = 0.0
+
+
+def on_new_upload(file_title):
+    """A new file just entered the library → flag every request it satisfies."""
+    try:
+        hits = [k for k, r in get_pending_requests().items()
+                if upload_matches_request(file_title, r.get("title"), r.get("year"))]
+        if not hits:
+            return
+        stamp = datetime.now(timezone.utc).isoformat()
+        for k in hits:
+            sb_patch(REQ_TABLE, {"req_key": f"eq.{k}"}, {"ready_at": stamp})
+        logger.info(f"Upload '{file_title}' matches request(s): {hits}")
+        schedule_sweep()
+    except Exception as e:
+        logger.error(f"on_new_upload error: {e}")
+
+
+def schedule_sweep(delay=None):
+    """Re-arm the 'quiet period' timer (each matching upload pushes it back)."""
+    delay = (AUTO_NOTIFY_QUIET + 5) if delay is None else delay
+    old = _SWEEP_TIMER[0]
+    if old:
+        old.cancel()
+    timer = threading.Timer(delay, sweep_ready_requests)
+    timer.daemon = True
+    timer.start()
+    _SWEEP_TIMER[0] = timer
+
+
+def sweep_ready_requests():
+    """Notify every request whose matching uploads have been quiet for AUTO_NOTIFY_QUIET seconds."""
+    if not _SWEEP_LOCK.acquire(blocking=False):
+        return
+    try:
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=AUTO_NOTIFY_QUIET)).isoformat()
+        due = sb_select(REQ_TABLE, {"select": "req_key", "ready_at": f"lt.{cutoff}", "limit": 1000})
+        for key in dict.fromkeys(r["req_key"] for r in (due or [])):
+            if key in PROCESSING:
+                continue
+            rows = sb_select(REQ_TABLE, {"select": "*", "req_key": f"eq.{key}",
+                                         "order": "id.asc", "limit": 1000})
+            if not rows:
+                continue
+            PROCESSING.add(key)
+            finish_request(rows, True, None, rows[0].get("admin_chat"), rows[0].get("admin_msg"), key)
+    except Exception as e:
+        logger.error(f"sweep error: {e}")
+    finally:
+        _SWEEP_LOCK.release()
+
+
+def maybe_sweep():
+    """Called on every incoming update; does real work at most once a minute."""
+    now = time.time()
+    if now - _LAST_SWEEP_CHECK[0] < 60:
+        return
+    _LAST_SWEEP_CHECK[0] = now
+    run_bg(sweep_ready_requests)
 
 
 # =========================================================
@@ -2061,7 +2260,10 @@ def handle_channel_post(msg):
         file_id = msg["photo"][-1]["file_id"]
 
     if caption and file_id:
-        insert_movie(caption.split("\n")[0], msg["message_id"], caption, chat_id, file_id)
+        title = insert_movie(caption.split("\n")[0], msg["message_id"], caption, chat_id, file_id)
+        if title:
+            CACHE.clear()                       # new file → stale search results must go
+            run_bg(on_new_upload, title)
 
 
 # =========================================================
@@ -2073,6 +2275,7 @@ def webhook():
     update = request.get_json(silent=True) or {}
 
     try:
+        maybe_sweep()
         if "message" in update:
             handle_message(update["message"])
         elif "callback_query" in update:
@@ -2090,6 +2293,14 @@ def webhook():
 @app.route("/")
 def home():
     return "BOT RUNNING"
+
+
+# Optional: point a free cron job (e.g. cron-job.org, every 5 min) at /tick so pending
+# notifications are also sent when the bot has had no other traffic.
+@app.route("/tick")
+def tick():
+    run_bg(sweep_ready_requests)
+    return "ok"
 
 
 # ---------------- START APP ----------------

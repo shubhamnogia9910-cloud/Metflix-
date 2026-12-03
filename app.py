@@ -2652,4 +2652,435 @@ border-radius:var(--r);padding:0 12px}
 .sec{margin:16px 2px 8px;color:var(--muted);font-size:12px;letter-spacing:1px;text-transform:uppercase}
 .chips{display:flex;gap:8px;overflow-x:auto;padding:2px 0 6px;scrollbar-width:none}
 .chips::-webkit-scrollbar{display:none}
-.chip{flex:none;padding:7px 13px;border-radius:99px;background:var(--card);border:1px solid var(--line);color:var(--text);font-size:13
+.chip{flex:none;padding:7px 13px;border-radius:99px;background:var(--card);border:1px solid var(--line);color:var(--text);font-size:13px}
+.chip.on{background:var(--gold);border-color:var(--gold);color:#201600;font-weight:700}
+.chip.sort{border-style:dashed;color:var(--gold2)}
+.card{display:flex;gap:12px;background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:10px;margin:6px 0 12px}
+.card img,.card .noimg{width:72px;height:104px;border-radius:10px;object-fit:cover;background:var(--bg2);flex:none}
+.card.big img,.card.big .noimg{width:96px;height:140px}
+.card h2{margin:2px 0 4px;font-size:17px;line-height:1.25}
+.card .meta{color:var(--muted);font-size:13px}
+.card .meta b{color:var(--gold2)}
+.card p{margin:8px 0 0;color:#c4ccdf;font-size:13px;display:-webkit-box;-webkit-line-clamp:5;-webkit-box-orient:vertical;overflow:hidden}
+.count{color:var(--muted);font-size:13px;margin:4px 2px 8px}
+.file{display:flex;align-items:center;gap:10px;background:var(--card);border:1px solid var(--line);
+border-radius:var(--r);padding:10px;margin-bottom:8px}
+.file:active{background:var(--bg2)}
+.badge{flex:none;min-width:62px;text-align:center;padding:8px 6px;border-radius:10px;background:var(--bg2);
+border:1px solid var(--line);color:var(--gold2);font-weight:700;font-size:12px}
+.info{flex:1;min-width:0}
+.name{font-size:14px;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.tags{display:flex;gap:5px;flex-wrap:wrap;margin-top:5px}
+.tag{font-size:11px;padding:2px 7px;border-radius:6px;background:var(--bg2);color:var(--muted);border:1px solid var(--line)}
+.send{flex:none;padding:9px 14px;border-radius:10px;background:var(--gold);color:#201600;font-weight:700;font-size:13px}
+.send:disabled{opacity:.7}
+.send.ok{background:var(--green);color:#04210f}
+.btn{display:block;width:100%;padding:14px;border-radius:var(--r);background:var(--gold);color:#201600;font-weight:800;font-size:15px;text-align:center;margin:10px 0}
+.btn.ghost{background:none;border:1px solid var(--line);color:var(--text);font-weight:600}
+.btn:disabled{opacity:.6}
+.opt{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:var(--card);border:1px solid var(--line);
+border-radius:var(--r);padding:12px;margin-bottom:8px}
+.opt span{flex:1}
+.opt small{color:var(--muted)}
+.empty{text-align:center;padding:26px 8px;color:var(--muted)}
+.empty .big{font-size:20px;color:var(--text);font-weight:700;margin-bottom:6px}
+.empty p{margin:6px 0 14px}
+.lat{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:12px 4px;border-bottom:1px solid var(--line)}
+.lat span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lat b{color:var(--gold);font-size:18px}
+.banner{background:#2b2108;border:1px solid #5c4710;color:var(--gold2);padding:12px;border-radius:var(--r);margin:6px 0 12px;font-size:13px}
+.banner button{margin-top:8px;color:#201600;background:var(--gold);padding:8px 14px;border-radius:10px;font-weight:700}
+.pill{font-size:11px;padding:3px 9px;border-radius:99px;font-weight:700}
+.pill.wait{background:#202a47;color:var(--blue)}
+.pill.ready{background:#10331f;color:var(--green)}
+.req{display:flex;align-items:center;gap:10px;background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:12px;margin-bottom:8px}
+.req div{flex:1;min-width:0}
+.req small{display:block;color:var(--muted);margin-top:2px}
+.sk{height:64px;border-radius:var(--r);margin-bottom:8px;background:linear-gradient(90deg,var(--card) 25%,var(--bg2) 50%,var(--card) 75%);
+background-size:200% 100%;animation:sh 1.2s infinite}
+@keyframes sh{to{background-position:-200% 0}}
+.nav{position:fixed;left:0;right:0;bottom:0;z-index:6;display:flex;background:rgba(16,23,42,.97);border-top:1px solid var(--line);
+padding:6px 10px calc(6px + env(safe-area-inset-bottom))}
+.nav button{flex:1;padding:8px;color:var(--muted);font-size:12px;border-radius:10px}
+.nav button b{display:block;font-size:19px;line-height:1.2}
+.nav button.on{color:var(--gold)}
+#toast{position:fixed;left:50%;bottom:calc(86px + env(safe-area-inset-bottom));transform:translateX(-50%);z-index:20;
+max-width:90%;background:#1d2742;border:1px solid var(--line);padding:10px 16px;border-radius:12px;font-size:14px;
+opacity:0;pointer-events:none;transition:opacity .2s;text-align:center}
+#toast.show{opacity:1}
+.shade{position:fixed;inset:0;z-index:30;background:rgba(0,0,0,.6);display:flex;align-items:flex-end}
+.sheet{width:100%;background:var(--bg2);border-radius:20px 20px 0 0;padding:18px 16px calc(18px + env(safe-area-inset-bottom));border-top:1px solid var(--line)}
+.sheet h3{margin:0 0 6px;font-size:18px}
+.sheet p{margin:0 0 10px;color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="top">
+  <div class="brand">METFLIX <i id="hello"></i></div>
+  <div class="search"><span aria-hidden="true">🔍</span>
+    <input id="q" type="search" inputmode="search" enterkeyhint="search" placeholder="Search movies &amp; series" autocomplete="off" autocapitalize="off" maxlength="80">
+    <button id="clr" aria-label="Clear" hidden>×</button>
+  </div>
+</div>
+<div id="view"></div>
+<div class="nav">
+  <button id="t-home" class="on"><b>🏠</b>Home</button>
+  <button id="t-reqs"><b>📩</b>My Requests</button>
+</div>
+<div id="toast"></div>
+<script nonce="__NONCE__">
+(function () {
+  "use strict";
+  var tg = window.Telegram && window.Telegram.WebApp;
+  var INIT = (tg && tg.initData) || "";
+  var $ = function (id) { return document.getElementById(id); };
+  var SORTS = ["b", "l", "s", "q"];
+  var SORT_NAME = { b: "Best match", l: "Biggest", s: "Smallest", q: "Best quality" };
+  var S = { view: "home", seq: 0, base: "", joined: true, join: [], latest: [], bot: "", canDM: true,
+            res: null, title: null, reqs: null, quality: null, lang: null, sort: "b" };
+
+  /* ---------- tiny helpers (all text is added as text nodes, never parsed as HTML) ---------- */
+  function h(tag, props) {
+    var el = document.createElement(tag);
+    var p = props || {};
+    Object.keys(p).forEach(function (k) {
+      var v = p[k];
+      if (v == null || v === false) return;
+      if (k === "class") el.className = v;
+      else if (k.indexOf("on") === 0) el.addEventListener(k.slice(2), v);
+      else el.setAttribute(k, v);
+    });
+    for (var i = 2; i < arguments.length; i++) add(el, arguments[i]);
+    return el;
+  }
+  function add(el, kid) {
+    if (kid == null || kid === false) return;
+    if (Array.isArray(kid)) { kid.forEach(function (k) { add(el, k); }); return; }
+    el.appendChild(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  function safeUrl(u) { return /^https:\/\/(t\.me|image\.tmdb\.org)\//.test(u || "") ? u : ""; }
+  function openLink(u) {
+    u = safeUrl(u); if (!u) return;
+    if (tg && /^https:\/\/t\.me\//.test(u) && tg.openTelegramLink) tg.openTelegramLink(u);
+    else window.open(u, "_blank", "noopener");
+  }
+  var toastTimer = null;
+  function toast(msg) {
+    var t = $("toast"); t.textContent = msg; t.classList.add("show");
+    clearTimeout(toastTimer); toastTimer = setTimeout(function () { t.classList.remove("show"); }, 2600);
+  }
+  function buzz(kind) {
+    try { if (kind === "ok") tg.HapticFeedback.notificationOccurred("success"); else tg.HapticFeedback.impactOccurred("light"); } catch (e) {}
+  }
+  function api(path, body) {
+    var payload = Object.assign({}, body || {}, { initData: INIT });
+    return fetch("/api/" + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })
+      .then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (!res.ok) { var e = new Error(data.error || "error"); e.code = res.status; throw e; }
+          return data;
+        });
+      });
+  }
+  function fail(e) {
+    if (e && !e.code) console.error(e);
+    toast(e && e.code === 401 ? "Session expired. Close and reopen the app."
+        : e && e.code === 429 ? "Slow down a little… thoda ruko."
+        : "Something went wrong. Please try again.");
+  }
+  function skeleton(n) { var d = h("div"); for (var i = 0; i < n; i++) d.appendChild(h("div", { class: "sk" })); return d; }
+  function sheet(title, text, actions) {
+    var shade = h("div", { class: "shade", onclick: function (ev) { if (ev.target === shade) shade.remove(); } },
+      h("div", { class: "sheet" }, h("h3", null, title), h("p", null, text), actions));
+    document.body.appendChild(shade);
+    return shade;
+  }
+
+  /* ---------- views ---------- */
+  function setView(v) {
+    S.view = v;
+    $("t-home").classList.toggle("on", v !== "requests");
+    $("t-reqs").classList.toggle("on", v === "requests");
+    try { if (v === "results" || v === "title") tg.BackButton.show(); else tg.BackButton.hide(); } catch (e) {}
+    render();
+    window.scrollTo(0, 0);
+  }
+  function render() {
+    var view = $("view"); view.replaceChildren();
+    if (S.view === "home") view.appendChild(renderHome());
+    else if (S.view === "results") view.appendChild(renderResults());
+    else if (S.view === "title") view.appendChild(renderTitle());
+    else view.appendChild(renderRequests());
+  }
+  function keepScroll(fn) { var y = window.scrollY; fn(); window.scrollTo(0, y); }
+
+  function joinBanner() {
+    if (S.joined) return null;
+    return h("div", { class: "banner" }, "Join our channel to download files. Files download karne ke liye channel join karo.",
+      h("div", null, h("button", { onclick: showJoin }, "Join now")));
+  }
+  function showJoin() {
+    var shade;
+    var acts = h("div", null,
+      (S.join || []).map(function (j) { return h("button", { class: "btn", onclick: function () { openLink(j.url); } }, "Join " + j.title); }),
+      h("button", { class: "btn ghost", onclick: function () { refreshInit().then(function () { shade.remove(); render(); }); } }, "I've joined ✓"));
+    shade = sheet("Join to continue", "Join the channel(s), then tap “I've joined”. Join karke wapas aao.", acts);
+  }
+  function showStart(why) {
+    var shade;
+    var text = why === "notify"
+      ? "To tell you when it's added, the bot must be able to message you. Open the bot and press Start. Bot kholke Start dabao."
+      : "I couldn't message you. Open the bot and press Start, then try again. Bot kholke Start dabao.";
+    shade = sheet("Open the bot first", text, h("div", null,
+      h("button", { class: "btn", onclick: function () { openLink("https://t.me/" + S.bot + "?start=1"); } }, "Open bot"),
+      h("button", { class: "btn ghost", onclick: function () { shade.remove(); } }, "Close")));
+  }
+
+  function renderHome() {
+    var box = h("div", null, joinBanner());
+    box.appendChild(h("div", { class: "sec" }, "Latest uploads"));
+    if (!S.latest.length) { box.appendChild(h("div", { class: "empty" }, "Type a movie or series name above. Upar naam likho.")); return box; }
+    S.latest.forEach(function (t) {
+      box.appendChild(h("button", { class: "lat", onclick: function () { searchFor(t); } }, h("span", null, t), h("b", null, "›")));
+    });
+    return box;
+  }
+
+  function tmdbCard(info, big) {
+    if (!info) return null;
+    var poster = safeUrl(info.poster);
+    var rating = Number(info.rating);
+    return h("div", { class: "card" + (big ? " big" : "") },
+      poster ? h("img", { src: poster, alt: "", loading: "lazy", referrerpolicy: "no-referrer" }) : h("div", { class: "noimg" }),
+      h("div", null,
+        h("h2", null, info.title + (info.year ? " (" + info.year + ")" : "")),
+        h("div", { class: "meta" }, rating > 0 ? h("b", null, "★ " + rating.toFixed(1)) : null,
+          rating > 0 ? " · " : null, info.kind === "t" ? "Series" : "Movie"),
+        big && info.overview ? h("p", null, info.overview) : null));
+  }
+
+  function searchFor(q, keep) {
+    q = (q || "").trim(); if (q.length < 2) return;
+    var my = ++S.seq;
+    $("q").value = q; $("clr").hidden = false;
+    if (!keep) { S.quality = null; S.lang = null; S.sort = "b"; }
+    S.res = null; S.base = q; setView("results");
+    api("search", { q: q, quality: S.quality, lang: S.lang, sort: S.sort, offset: 0 }).then(function (r) {
+      if (my !== S.seq) return;
+      S.res = r; S.base = r.query || q; S.quality = r.quality; S.lang = r.lang; S.sort = r.sort; render();
+    }).catch(function (e) { if (my === S.seq) { S.res = { error: true }; render(); } fail(e); });
+  }
+  function loadMore(btn) {
+    btn.disabled = true;
+    api("search", { q: S.base, quality: S.quality, lang: S.lang, sort: S.sort, offset: S.res.items.length }).then(function (r) {
+      S.res.items = S.res.items.concat(r.items); S.res.total = r.total; keepScroll(render);
+    }).catch(function (e) { btn.disabled = false; fail(e); });
+  }
+
+  function chipRow(label, all, current, onPick) {
+    if (!all || all.length < 2) return null;
+    return h("div", { class: "chips" },
+      h("button", { class: "chip" + (current ? "" : " on"), onclick: function () { onPick(null); } }, "All " + label),
+      all.map(function (x) { return h("button", { class: "chip" + (current === x ? " on" : ""), onclick: function () { onPick(current === x ? null : x); } }, x); }));
+  }
+  function fileRow(it) {
+    var btn = h("button", { class: "send" }, "Send");
+    var row = h("div", { class: "file", onclick: function () { sendFile(it, btn); } },
+      h("div", { class: "badge" }, it.size || "—"),
+      h("div", { class: "info" }, h("div", { class: "name" }, it.name),
+        h("div", { class: "tags" }, (it.quality || []).concat(it.langs || []).map(function (t) { return h("span", { class: "tag" }, t); }))),
+      btn);
+    return row;
+  }
+  function sendFile(it, btn) {
+    if (btn.disabled || btn.classList.contains("ok")) return;
+    var old = btn.textContent; btn.disabled = true; btn.textContent = "…";
+    function reset() { btn.disabled = false; btn.textContent = old; }
+    api("send", { mid: it.mid, cid: it.cid }).then(function (r) {
+      if (r.status === "sent") { btn.disabled = false; btn.textContent = "Sent ✓"; btn.classList.add("ok"); buzz("ok"); toast("Sent to your Telegram chat ✅ · Chat me bhej diya"); }
+      else if (r.status === "join") { reset(); S.join = r.join || []; S.joined = false; showJoin(); }
+      else if (r.status === "failed") { reset(); showStart(); }
+      else { reset(); toast("This file is no longer available."); }
+    }).catch(function (e) { reset(); fail(e); });
+  }
+
+  function renderResults() {
+    var r = S.res, box = h("div");
+    if (!r) { box.appendChild(skeleton(5)); return box; }
+    if (r.error) { box.appendChild(h("div", { class: "empty" }, h("div", { class: "big" }, "Couldn't load"), "Please try again.")); return box; }
+    add(box, joinBanner());
+    add(box, tmdbCard(r.tmdb));
+    if (!r.items.length) { box.appendChild(notFound(r)); return box; }
+    add(box, chipRow("Quality", r.qualities, S.quality, function (v) { S.quality = v; searchFor(S.base, true); }));
+    add(box, chipRow("Languages", r.langs, S.lang, function (v) { S.lang = v; searchFor(S.base, true); }));
+    box.appendChild(h("div", { class: "chips" }, h("button", { class: "chip sort", onclick: function () {
+      S.sort = SORTS[(SORTS.indexOf(S.sort) + 1) % SORTS.length]; searchFor(S.base, true); } }, "Sort: " + SORT_NAME[S.sort])));
+    box.appendChild(h("div", { class: "count" }, r.total + " file" + (r.total === 1 ? "" : "s") + (r.note ? " · filters removed" : "")));
+    r.items.forEach(function (it) { box.appendChild(fileRow(it)); });
+    if (r.items.length < r.total) { var m = h("button", { class: "btn ghost" }, "Load more"); m.addEventListener("click", function () { loadMore(m); }); box.appendChild(m); }
+    return box;
+  }
+
+  function notFound(r) {
+    var box = h("div", null, h("div", { class: "empty" }, h("div", { class: "big" }, "Not in the library yet"),
+      h("p", null, "Check the spelling, pick the right title below, or request it. Library me nahi mili.")));
+    if ((r.suggest || []).length) {
+      box.appendChild(h("div", { class: "sec" }, "Did you mean"));
+      box.appendChild(h("div", { class: "chips" }, r.suggest.map(function (s) { return h("button", { class: "chip", onclick: function () { searchFor(s); } }, s); })));
+    }
+    if ((r.options || []).length) {
+      box.appendChild(h("div", { class: "sec" }, "Is it one of these?"));
+      r.options.forEach(function (o) {
+        box.appendChild(h("button", { class: "opt", onclick: function () { openTitle(o.kind, o.id); } },
+          h("span", null, o.title, o.year ? " (" + o.year + ")" : ""), h("small", null, o.kind === "t" ? "Series" : "Movie"), h("b", null, "›")));
+      });
+    }
+    box.appendChild(h("button", { class: "btn ghost", onclick: function () { doRequest({ name: S.base }, null); } }, "Not listed? Request “" + S.base + "”"));
+    return box;
+  }
+
+  function openTitle(kind, id) {
+    var my = ++S.seq; S.res = null; S.title = null; setView("results");
+    api("title", { kind: kind, id: id }).then(function (r) {
+      if (my !== S.seq) return;
+      if (r.in_library) { S.base = r.query; S.quality = null; S.lang = null; S.sort = "b"; S.res = r; S.res.tmdb = r.info; setView("results"); }
+      else { S.title = r; setView("title"); }
+    }).catch(function (e) { if (my === S.seq) { S.res = { error: true }; render(); } fail(e); });
+  }
+  function renderTitle() {
+    var t = S.title, box = h("div");
+    if (!t) return box;
+    add(box, tmdbCard(t.info, true));
+    if (t.requested) {
+      box.appendChild(h("div", { class: "banner" }, "You've requested this ✓ We'll message you here when it's added. Add hote hi bata denge."));
+    } else {
+      var b = h("button", { class: "btn" }, "Request this " + (t.info.kind === "t" ? "series" : "movie"));
+      b.addEventListener("click", function () { doRequest({ kind: t.info.kind, id: t.info.id }, b); });
+      box.appendChild(b);
+      box.appendChild(h("p", { class: "count" }, "Not in our library yet. Library me abhi nahi hai."));
+    }
+    return box;
+  }
+
+  function doRequest(payload, btn) {
+    var go = function () {
+      if (btn) btn.disabled = true;
+      api("request", payload).then(function (r) {
+        if (btn) btn.disabled = false;
+        var st = r.status;
+        if (st === "ok") {
+          buzz("ok"); S.reqs = null;
+          toast(r.count > 1 ? "Requested ✅ " + (r.count - 1) + " more waiting too" : "Requested ✅ We'll tell you when it's added");
+          if (S.view === "title" && S.title) { S.title.requested = true; render(); }
+          else { setView("requests"); loadRequests(); }
+        } else if (st === "available") { toast("Already available! Opening… "); searchFor(r.probe || payload.name || ""); }
+        else if (st === "already") { toast("You've already requested this. Pehle hi request ho chuki hai."); if (S.title) { S.title.requested = true; render(); } }
+        else if (st === "limit") toast("Daily limit reached. Kal dobara try karo.");
+        else if (st === "bad_name") toast("Please type a longer name.");
+        else toast("Couldn't save your request. Please try again shortly.");
+      }).catch(function (e) { if (btn) btn.disabled = false; fail(e); });
+    };
+    if (S.canDM) return go();
+    var ask = tg && tg.requestWriteAccess;
+    if (!ask) { showStart("notify"); return; }
+    try { tg.requestWriteAccess(function (ok) { if (ok) { S.canDM = true; go(); } else showStart("notify"); }); }
+    catch (e) { showStart("notify"); }
+  }
+
+  function renderRequests() {
+    var box = h("div", null, h("div", { class: "sec" }, "My requests"));
+    if (S.reqs === null) { box.appendChild(skeleton(3)); return box; }
+    if (!S.reqs.length) {
+      box.appendChild(h("div", { class: "empty" }, h("div", { class: "big" }, "No requests"),
+        h("p", null, "Search a title that isn't in the library and request it. Jo movie nahi mili, uski request karo.")));
+      return box;
+    }
+    S.reqs.forEach(function (r) {
+      box.appendChild(h("div", { class: "req" }, h("div", null, r.title + (r.year ? " (" + r.year + ")" : ""),
+        h("small", null, r.kind === "t" ? "Series" : r.kind === "m" ? "Movie" : "Typed name")),
+        h("span", { class: "pill " + (r.status === "ready" ? "ready" : "wait") }, r.status === "ready" ? "Being added" : "Waiting")));
+    });
+    return box;
+  }
+  function loadRequests() {
+    S.reqs = null; render();
+    api("requests", {}).then(function (r) { S.reqs = r.items || []; if (S.view === "requests") render(); })
+      .catch(function (e) { S.reqs = []; if (S.view === "requests") render(); fail(e); });
+  }
+
+  function refreshInit() {
+    return api("init", {}).then(function (r) {
+      S.joined = r.joined; S.join = r.join || []; S.latest = r.latest || []; S.bot = r.bot || ""; S.canDM = !!r.can_dm;
+      $("hello").textContent = r.name ? "Hi, " + r.name : "";
+    }).catch(fail);
+  }
+
+  /* ---------- start ---------- */
+  function boot() {
+    if (!INIT) {
+      $("view").appendChild(h("div", { class: "empty" }, h("div", { class: "big" }, "Open inside Telegram"),
+        h("p", null, "This app works from the Metflix bot in Telegram. Telegram ke andar se kholo.")));
+      return;
+    }
+    try { tg.ready(); tg.expand(); tg.setHeaderColor("#0a0e17"); tg.setBackgroundColor("#0a0e17"); tg.BackButton.onClick(function () { S.seq++; setView("home"); }); } catch (e) {}
+    var input = $("q"), timer = null;
+    input.addEventListener("input", function () {
+      $("clr").hidden = !input.value; clearTimeout(timer);
+      timer = setTimeout(function () { searchFor(input.value); }, 450);
+    });
+    input.addEventListener("keydown", function (ev) { if (ev.key === "Enter") { clearTimeout(timer); input.blur(); searchFor(input.value); } });
+    $("clr").addEventListener("click", function () { input.value = ""; $("clr").hidden = true; S.seq++; setView("home"); });
+    $("t-home").addEventListener("click", function () { S.seq++; setView("home"); });
+    $("t-reqs").addEventListener("click", function () { S.seq++; setView("requests"); loadRequests(); });
+    render();
+    refreshInit().then(function () { if (S.view === "home") render(); });
+  }
+  boot();
+})();
+</script>
+</body>
+</html>
+'''
+
+
+# =========================================================
+# 🌐 WEBHOOK
+# =========================================================
+
+@app.route("/webhook", methods=["POST"])
+def webhook():
+    update = request.get_json(silent=True) or {}
+
+    try:
+        maybe_sweep()
+        if "message" in update:
+            handle_message(update["message"])
+        elif "callback_query" in update:
+            handle_callback(update["callback_query"])
+        elif "channel_post" in update:
+            handle_channel_post(update["channel_post"])
+    except Exception:
+        # always return 200 so Telegram doesn't retry the same update forever
+        logger.exception("Webhook error")
+
+    return {"ok": True}
+
+
+# ---------------- HEALTH CHECK ----------------
+@app.route("/")
+def home():
+    return "BOT RUNNING"
+
+
+# Optional: point a free cron job (e.g. cron-job.org, every 5 min) at /tick so pending
+# notifications are also sent when the bot has had no other traffic.
+@app.route("/tick")
+def tick():
+    run_bg(sweep_ready_requests)
+    return "ok"
+
+
+# ---------------- START APP ----------------
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)

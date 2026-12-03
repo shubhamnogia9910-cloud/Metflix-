@@ -1,5 +1,5 @@
 """
-Metflix Bot  —  PHASE 3 + REQUEST FLOW (PART A + B + C/D)
+Metflix Bot  —  PHASE 3 + REQUEST FLOW + MINI APP
 -----------------------------------------------
 ✔ Fuzzy search: typo-tolerant "Did you mean" buttons (DB probes + difflib, TMDB fallback)
 ✔ One-tap suggestions → results
@@ -32,6 +32,15 @@ NEW in Part C/D  (auto-notify)
 ✔ Search cache never keeps an empty result and is cleared on every upload
 ✔ Messages are English + a short Hinglish line
 
+NEW: Telegram Mini App  (served by this same service at  <your-render-url>/app)
+✔ Search with poster card, quality / language filters, sorting, "load more"
+✔ Tap a file → it is sent to the user's chat (force-join checked, DM-blocked users get a Start hint)
+✔ TMDB "is it one of these?" + Request button, and a "My Requests" tab
+✔ Latest uploads on the home screen
+✔ Telegram signs every call (initData) so nobody can pretend to be another user
+✔ Bug fixed: forged deep links can no longer make the bot copy messages from other chats
+BotFather → /mybots → your bot → Bot Settings → Configure Mini App → Enable → URL = <your-render-url>/app
+
 Env vars: BOT_TOKEN, BOT_USERNAME, SITE_URL, STORAGE_CHANNELS,
           FORCE_CHANNEL_IDS, FORCE_GROUP_IDS, FORCE_CHANNEL_USERNAME,
           FORCE_GROUP_USERNAME, SUPABASE_URL, SUPABASE_KEY, TMDB_API_KEY,
@@ -45,13 +54,18 @@ import json
 import time
 import html
 import logging
+import hmac
+import hashlib
+import secrets
+import functools
 import threading
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
+from urllib.parse import parse_qsl
 
 import requests
-from flask import Flask, request
+from flask import Flask, request, Response, jsonify
 from dotenv import load_dotenv
 
 # ---------------- LOAD ENV ----------------
@@ -688,14 +702,14 @@ def suggest_titles(query, strict=False, limit=5):
 
         # not enough? ask TMDB for the correct spelling and keep only what we actually have
         if len(out) < 3:
-            seen = {o.lower() for o in out}
+            seen = {clean_title(o).lower() for o in out}
             for t in tmdb_titles(query):
                 label = safe_query(t)
-                if not label or label.lower() in seen or len(out) >= limit:
+                if not label or clean_title(label).lower() in seen or len(out) >= limit:
                     continue
                 if get_all_results(label):
                     out.append(label)
-                    seen.add(label.lower())
+                    seen.add(clean_title(label).lower())
 
         _cache_put(key, out)
         return out
@@ -880,8 +894,8 @@ def get_view(query, offset=0, state=DEFAULT_STATE):
 # 🔥 PREMIUM BUTTON BUILDER
 # =========================================================
 
-def movie_label(movie):
-    """'2.91 GB » Jailer 2 (2026) 1080p Telugu'  — clean, no emoji clutter."""
+def movie_parts(movie):
+    """(size, title) of one file, e.g. ('2.91 GB', 'Jailer 2 (2026) • 1080P') — no emoji clutter."""
     raw = movie.get("caption") or movie.get("title") or "Movie"
     first_line = raw.split("\n")[0]
     if len(first_line.strip()) < 3:
@@ -895,7 +909,12 @@ def movie_label(movie):
     extra = [q for q in extract_quality(raw)[:2] if q.lower() not in title.lower()]
     if extra:
         title += " • " + " • ".join(extra)
+    return size, title
 
+
+def movie_label(movie):
+    """'2.91 GB » Jailer 2 (2026) 1080p Telugu'"""
+    size, title = movie_parts(movie)
     label = f"{size} » {title}" if size else title
     return label[:60]
 
@@ -1040,10 +1059,20 @@ def build_caption(raw_caption):
     return esc(text) + promo
 
 
-def send_movie_to_user(chat_id, channel_id, message_id):
-    """Returns True if the file reached the user."""
+_UNSET = object()
+
+
+def send_movie_to_user(chat_id, channel_id, message_id, caption=_UNSET):
+    """Returns True if the file reached the user.
+    Only files that are in the library can be sent: a forged deep link such as
+    t.me/bot?start=get_5_-100123 must never make the bot copy messages out of other chats."""
     try:
-        final_caption = build_caption(fetch_caption(channel_id, message_id))
+        if caption is _UNSET:
+            caption = fetch_caption(channel_id, message_id)
+        if caption is None:
+            logger.warning(f"Refused to send {channel_id}/{message_id}: not in the library")
+            return False
+        final_caption = build_caption(caption)
 
         res = tg("copyMessage", chat_id=chat_id, from_chat_id=channel_id,
                  message_id=message_id, caption=final_caption, parse_mode="HTML")
@@ -1239,6 +1268,14 @@ HELP_TEXT = (
 )
 
 
+def app_markup():
+    """'Open Metflix App' button (a t.me link, so it also works inside groups)."""
+    if not BOT_USERNAME:
+        return None
+    return {"inline_keyboard": [[btn("Open Metflix App", url=f"https://t.me/{BOT_USERNAME}?startapp",
+                                     style=STYLE_CONTROL)]]}
+
+
 def handle_start(chat_id, user, text, reply_to=None, thread=None):
     user_id = user.get("id")
     parts = text.split()
@@ -1253,7 +1290,9 @@ def handle_start(chat_id, user, text, reply_to=None, thread=None):
             return
 
         if check_access(chat_id, user_id):
-            send_movie_to_user(chat_id, channel_id, message_id)
+            if not send_movie_to_user(chat_id, channel_id, message_id):
+                send_message(chat_id, "Sorry, this file isn't available any more.\n"
+                                      "Yeh file ab available nahi hai.")
         return
 
     name = esc(user.get("first_name", "User"))
@@ -1272,7 +1311,7 @@ def handle_start(chat_id, user, text, reply_to=None, thread=None):
         send_message(chat_id, welcome, join_buttons(user_id, not_joined),
                      reply_to=reply_to, thread=thread)
     else:
-        send_message(chat_id, welcome, reply_to=reply_to, thread=thread)
+        send_message(chat_id, welcome, app_markup(), reply_to=reply_to, thread=thread)
 
 
 def deliver_results(chat_id, q_text, filters, reply_to, thread, in_group, tmdb=None):
@@ -1554,26 +1593,19 @@ def admin_markup(anchor_id):
     ]]}
 
 
-def submit_request(user, chat, name_raw, reply_to=None, thread=None, tmdb=None):
-    """Save the request and make sure the admins know. Returns True if it was saved.
-    `tmdb` = a confirmed TMDB pick (from tmdb_detail); without it the typed name is used."""
-    chat_id = chat["id"]
-    in_group = is_group_chat(chat)
+def request_core(user, chat_id, origin, name_raw, tmdb=None):
+    """The whole request logic with NO chat messages, shared by the bot and the Mini App.
+    Returns (status, info). status: ok | bad_name | available | no_admin | db_error |
+    already | limit | admin_fail.   info: name, year, count, probe, show_cb."""
     uid = user.get("id")
-
-    def say(text, buttons=None):
-        mid = send_message(chat_id, text, buttons, reply_to=reply_to, thread=thread)
-        autodelete_in_groups(chat_id, mid, in_group)
-
     name = clean_request_name(tmdb["title"] if tmdb else name_raw)
+    info = {"name": name}
     norm = clean_title(name).lower()
 
     if len(norm) < 2:
-        say("Please type a movie name, e.g. <code>/request Jailer 2</code>\n"
-            "Movie ka naam bhi likho.")
-        return False
+        return "bad_name", info
 
-    # already in the library? send them there instead of bothering the admins
+    # already in the library? then nobody needs to bother the admins
     if tmdb:
         probes = title_variants(tmdb.get("search_names") or [name])
         show_cb = f"tm|{tmdb['kind']}|{tmdb['id']}"
@@ -1582,15 +1614,12 @@ def submit_request(user, chat, name_raw, reply_to=None, thread=None, tmdb=None):
         show_cb = None
     for p in probes:
         if p and get_all_results(p):
-            say(f"<b>{esc(name)}</b> is already available!\n(pehle se available hai)",
-                {"inline_keyboard": [[btn("Show Results", show_cb or f"s|{p}", style=STYLE_CONTROL)]]})
-            return False
+            info.update(probe=p, show_cb=show_cb)
+            return "available", info
 
     targets = request_targets()
     if not targets:
-        say("The request system isn't set up yet. Please contact the admin.\n"
-            "Request system abhi set nahi hai.")
-        return False
+        return "no_admin", info
 
     cleanup_old_requests()
     key = request_key(tmdb, name)
@@ -1598,26 +1627,18 @@ def submit_request(user, chat, name_raw, reply_to=None, thread=None, tmdb=None):
 
     rows = sb_select(REQ_TABLE, {"select": cols, "req_key": f"eq.{key}", "order": "id.asc", "limit": 1000})
     if rows is None:
-        say("Couldn't save your request right now. Please try again shortly.\n"
-            "Request abhi save nahi ho paayi, thodi der baad try karo.")
-        return False
+        return "db_error", info
 
     if any(r.get("user_id") == uid for r in rows):
-        say(f"You've already requested <b>{esc(name)}</b>. We'll tell you once it's added.\n"
-            "Aap ye request pehle hi kar chuke ho.")
-        return False
+        return "already", info
 
     since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     mine = sb_select(REQ_TABLE, {"select": "id", "user_id": f"eq.{uid}", "created_at": f"gte.{since}",
                                  "limit": REQUEST_LIMIT_PER_DAY})
     if mine is None:
-        say("Couldn't save your request right now. Please try again shortly.\n"
-            "Request abhi save nahi ho paayi, thodi der baad try karo.")
-        return False
+        return "db_error", info
     if len(mine) >= REQUEST_LIMIT_PER_DAY:
-        say(f"Daily limit reached ({REQUEST_LIMIT_PER_DAY} requests). Please try again tomorrow.\n"
-            "Aaj ki limit poori ho gayi, kal dobara try karo.")
-        return False
+        return "limit", info
 
     status = sb_insert(REQ_TABLE, {
         "req_key": key,
@@ -1631,20 +1652,14 @@ def submit_request(user, chat, name_raw, reply_to=None, thread=None, tmdb=None):
         "username": user.get("username"),
     })
     if status == "dup":
-        say(f"You've already requested <b>{esc(name)}</b>. We'll tell you once it's added.\n"
-            "Aap ye request pehle hi kar chuke ho.")
-        return False
+        return "already", info
     if status != "ok":
-        say("Couldn't save your request right now. Please try again shortly.\n"
-            "Request abhi save nahi ho paayi, thodi der baad try karo.")
-        return False
+        return "db_error", info
 
     invalidate_pending()
     rows = sb_select(REQ_TABLE, {"select": cols, "req_key": f"eq.{key}", "order": "id.asc", "limit": 1000})
     if not rows:
-        say("Couldn't save your request right now. Please try again shortly.\n"
-            "Request abhi save nahi ho paayi, thodi der baad try karo.")
-        return False
+        return "db_error", info
 
     mine_row = next((r for r in rows if r.get("user_id") == uid), None)
     anchor = rows[0]
@@ -1653,7 +1668,6 @@ def submit_request(user, chat, name_raw, reply_to=None, thread=None, tmdb=None):
     by = user.get("first_name", "User")
     if user.get("username"):
         by += f" @{user['username']}"
-    origin = chat.get("title") or ("Group" if in_group else "Private chat")
     latest = f"{by} ({uid}) · {origin}"
 
     text = admin_request_text(anchor, count, latest)
@@ -1673,21 +1687,65 @@ def submit_request(user, chat, name_raw, reply_to=None, thread=None, tmdb=None):
         if not first:       # admins could not be reached → undo, so the user can simply retry
             if mine_row:
                 sb_delete(REQ_TABLE, {"id": f"eq.{mine_row['id']}"})
-            say("Couldn't send your request. Please try again shortly.\n"
-                "Request bhej nahi paya, thodi der baad try karo.")
-            return False
+            return "admin_fail", info
 
         sb_patch(REQ_TABLE, {"id": f"eq.{anchor['id']}"}, {"admin_chat": first[0], "admin_msg": first[1]})
 
-    year = f" ({esc(anchor['year'])})" if anchor.get("year") else ""
-    reply = (f"<b>Request submitted ✅</b>\nRequest submit ho gayi.\n\n{esc(name)}{year}\n\n"
-             "We'll notify you here as soon as it's added.\nAdd hote hi bata denge.")
-    if count > 1:
-        others = count - 1
-        reply += (f"\n\n{others} more {'person is' if others == 1 else 'people are'} waiting for this too.\n"
-                  f"{others} aur log bhi wait kar rahe hain.")
-    say(reply)
-    return True
+    info.update(year=anchor.get("year"), count=count)
+    return "ok", info
+
+
+MSG_SAVE_FAIL = ("Couldn't save your request right now. Please try again shortly.\n"
+                 "Request abhi save nahi ho paayi, thodi der baad try karo.")
+
+
+def submit_request(user, chat, name_raw, reply_to=None, thread=None, tmdb=None):
+    """Save the request and tell the user what happened. Returns True if it was saved.
+    `tmdb` = a confirmed TMDB pick (from tmdb_detail); without it the typed name is used."""
+    chat_id = chat["id"]
+    in_group = is_group_chat(chat)
+
+    def say(text, buttons=None):
+        mid = send_message(chat_id, text, buttons, reply_to=reply_to, thread=thread)
+        autodelete_in_groups(chat_id, mid, in_group)
+
+    origin = chat.get("title") or ("Group" if in_group else "Private chat")
+    status, info = request_core(user, chat_id, origin, name_raw, tmdb)
+    name = info.get("name", "")
+
+    if status == "ok":
+        year = f" ({esc(info['year'])})" if info.get("year") else ""
+        reply = (f"<b>Request submitted ✅</b>\nRequest submit ho gayi.\n\n{esc(name)}{year}\n\n"
+                 "We'll notify you here as soon as it's added.\nAdd hote hi bata denge.")
+        if info["count"] > 1:
+            others = info["count"] - 1
+            reply += (f"\n\n{others} more {'person is' if others == 1 else 'people are'} waiting for this too.\n"
+                      f"{others} aur log bhi wait kar rahe hain.")
+        say(reply)
+        return True
+
+    if status == "bad_name":
+        say("Please type a movie name, e.g. <code>/request Jailer 2</code>\n"
+            "Movie ka naam bhi likho.")
+    elif status == "available":
+        say(f"<b>{esc(name)}</b> is already available!\n(pehle se available hai)",
+            {"inline_keyboard": [[btn("Show Results", info.get("show_cb") or f"s|{info['probe']}",
+                                      style=STYLE_CONTROL)]]})
+    elif status == "no_admin":
+        say("The request system isn't set up yet. Please contact the admin.\n"
+            "Request system abhi set nahi hai.")
+    elif status == "limit":
+        say(f"Daily limit reached ({REQUEST_LIMIT_PER_DAY} requests). Please try again tomorrow.\n"
+            "Aaj ki limit poori ho gayi, kal dobara try karo.")
+    elif status == "already":
+        say(f"You've already requested <b>{esc(name)}</b>. We'll tell you once it's added.\n"
+            "Aap ye request pehle hi kar chuke ho.")
+    elif status == "admin_fail":
+        say("Couldn't send your request. Please try again shortly.\n"
+            "Request bhej nahi paya, thodi der baad try karo.")
+    else:
+        say(MSG_SAVE_FAIL)
+    return False
 
 
 # ---------------- notifying the requesters ----------------
@@ -1868,7 +1926,16 @@ def handle_message(msg):
         return
 
     if re.match(r'^/help(@\w+)?\s*$', text, re.I):
-        send_message(chat_id, HELP_TEXT, reply_to=reply_to, thread=thread)
+        send_message(chat_id, HELP_TEXT, app_markup(), reply_to=reply_to, thread=thread)
+        return
+
+    if re.match(r'^/app(@\w+)?\s*$', text, re.I):
+        markup = app_markup()
+        send_message(chat_id,
+                     "Open the Metflix app: search, request and get your files right inside Telegram.\n"
+                     "Metflix app kholo: search, request aur files seedha Telegram me." if markup else
+                     "The app isn't available right now.",
+                     markup, reply_to=reply_to, thread=thread)
         return
 
     m = re.match(r'^/(?:request|req)(?:@\w+)?(?:\s+(.*))?$', text, re.I | re.S)
@@ -2267,43 +2334,322 @@ def handle_channel_post(msg):
 
 
 # =========================================================
-# 🌐 WEBHOOK
+# 📱 MINI APP  (a Telegram Web App served by this same Flask service)
 # =========================================================
+# GET  /app            the page itself
+# POST /api/<name>     JSON API. Every call carries Telegram's signed `initData`; the server
+#                      verifies the signature, so the user id can never be forged.
 
-@app.route("/webhook", methods=["POST"])
-def webhook():
-    update = request.get_json(silent=True) or {}
+APP_PAGE = 20                     # files per page inside the app
+INITDATA_MAX_AGE = 86400          # an app session is valid for a day
+RATE_LIMITS = {                   # per user: (max calls, per seconds)
+    "init": (20, 60), "search": (40, 60), "title": (30, 60),
+    "send": (12, 60), "request": (6, 60), "requests": (20, 60),
+}
+_RATE = {}
+_LATEST = {"ts": 0.0, "items": []}
 
+
+def verify_init_data(init_data, max_age=INITDATA_MAX_AGE):
+    """Check Telegram's HMAC signature on the app's initData. Returns the user dict or None."""
     try:
-        maybe_sweep()
-        if "message" in update:
-            handle_message(update["message"])
-        elif "callback_query" in update:
-            handle_callback(update["callback_query"])
-        elif "channel_post" in update:
-            handle_channel_post(update["channel_post"])
+        if not isinstance(init_data, str) or not init_data or len(init_data) > 4096 or not BOT_TOKEN:
+            return None
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        got = pairs.pop("hash", None)
+        if not got:
+            return None
+        check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+        secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+        want = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(want, got):
+            return None
+        if time.time() - int(pairs.get("auth_date", "0")) > max_age:
+            return None
+        user = json.loads(pairs.get("user", "{}"))
+        if not isinstance(user, dict) or isinstance(user.get("id"), bool) or not isinstance(user.get("id"), int):
+            return None
+        return user
     except Exception:
-        # always return 200 so Telegram doesn't retry the same update forever
-        logger.exception("Webhook error")
-
-    return {"ok": True}
+        return None
 
 
-# ---------------- HEALTH CHECK ----------------
-@app.route("/")
-def home():
-    return "BOT RUNNING"
+def rate_ok(uid, bucket):
+    limit, window = RATE_LIMITS[bucket]
+    now = time.time()
+    hits = [t for t in _RATE.get((uid, bucket), []) if now - t < window]
+    if len(hits) >= limit:
+        _RATE[(uid, bucket)] = hits
+        return False
+    hits.append(now)
+    _RATE[(uid, bucket)] = hits
+    if len(_RATE) > 5000:
+        for k in [k for k, v in _RATE.items() if not any(now - t < 120 for t in v)]:
+            _RATE.pop(k, None)
+    return True
 
 
-# Optional: point a free cron job (e.g. cron-job.org, every 5 min) at /tick so pending
-# notifications are also sent when the bot has had no other traffic.
-@app.route("/tick")
-def tick():
-    run_bg(sweep_ready_requests)
-    return "ok"
+def api_call(bucket):
+    """JSON in / JSON out, Telegram-verified user, per-user rate limit, errors never leak details."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper():
+            body = request.get_json(silent=True)
+            if not isinstance(body, dict):
+                return jsonify(error="bad_request"), 400
+            user = verify_init_data(body.get("initData"))
+            if not user:
+                return jsonify(error="unauthorized"), 401
+            if not rate_ok(user["id"], bucket):
+                return jsonify(error="rate_limited"), 429
+            try:
+                out = fn(user, body)
+            except Exception:
+                logger.exception(f"api {bucket} error")
+                return jsonify(error="server_error"), 500
+            if isinstance(out, tuple):
+                return jsonify(out[0]), out[1]
+            return jsonify(out)
+        return wrapper
+    return deco
 
 
-# ---------------- START APP ----------------
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+def _int(v, lo, hi, default=None):
+    if isinstance(v, bool) or not isinstance(v, int):
+        return default
+    return v if lo <= v <= hi else default
+
+
+def _str(v, n=80):
+    return re.sub(r'\s+', ' ', v).strip()[:n] if isinstance(v, str) else ""
+
+
+def app_item(m):
+    raw = _text(m)
+    size, title = movie_parts(m)
+    return {"name": title[:90], "size": size, "quality": extract_quality(raw)[:3],
+            "langs": extract_languages(raw)[:3], "mid": m.get("message_id"), "cid": m.get("channel_id")}
+
+
+def app_search_payload(query, quality, lang, sort, offset):
+    results = get_all_results(query)
+    filtered = sort_results(apply_filters(results, quality, lang), sort, query)
+    return {"query": query, "total": len(filtered), "offset": offset,
+            "items": [app_item(m) for m in filtered[offset: offset + APP_PAGE]],
+            "qualities": get_available_qualities(results), "langs": get_available_langs(results),
+            "quality": quality, "lang": lang, "sort": sort}
+
+
+def tmdb_card(info, kind="m"):
+    if not info:
+        return None
+    return {"title": info.get("title") or "", "year": info.get("year") or "", "rating": info.get("rating") or 0,
+            "overview": (info.get("overview") or "")[:300], "poster": info.get("poster"),
+            "kind": info.get("kind", kind), "id": info.get("id")}
+
+
+def join_links(not_joined):
+    out = []
+    for cid in not_joined:
+        info = get_chat_info(cid)
+        if info and info.get("username"):
+            out.append({"title": info.get("title") or "Channel", "url": f"https://t.me/{info['username']}"})
+    if not out and FORCE_CHANNEL_USERNAME:
+        out.append({"title": "Channel", "url": f"https://t.me/{FORCE_CHANNEL_USERNAME}"})
+    return out
+
+
+def get_latest_titles(n=15):
+    """Newest uploads across all tables, one line per movie/show (episodes are collapsed)."""
+    now = time.time()
+    if _LATEST["items"] and now - _LATEST["ts"] < 120:
+        return _LATEST["items"]
+
+    def one(table):
+        try:
+            r = requests.get(_sb_url(table), headers=HEADERS, timeout=6,
+                             params={"select": "title,created_at", "order": "id.desc", "limit": 25})
+            data = r.json() if r.status_code == 200 else []
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    with ThreadPoolExecutor(max_workers=len(ALL_TABLES)) as executor:
+        rows = [x for part in executor.map(one, ALL_TABLES) for x in part]
+    rows.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+
+    seen, out = set(), []
+    for r in rows:
+        name = re.sub(r'\s+S\d{1,2}\s*E\d{1,3}.*$', '', (r.get("title") or "").strip(), flags=re.I).strip()
+        key = name.lower()
+        if len(name) < 2 or key in seen:
+            continue
+        seen.add(key)
+        out.append(name)
+        if len(out) >= n:
+            break
+
+    if out:
+        _LATEST["ts"], _LATEST["items"] = now, out
+    return out
+
+
+@app.route("/app")
+def mini_app():
+    nonce = secrets.token_urlsafe(16)
+    resp = Response(MINI_APP_HTML.replace("__NONCE__", nonce), mimetype="text/html")
+    resp.headers["Content-Security-Policy"] = (
+        f"default-src 'none'; script-src 'nonce-{nonce}' https://telegram.org; "
+        "style-src 'unsafe-inline'; img-src https://image.tmdb.org data:; connect-src 'self'; "
+        "base-uri 'none'; form-action 'none'")
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
+
+
+@app.route("/api/init", methods=["POST"])
+@api_call("init")
+def api_init(user, body):
+    not_joined = get_not_joined_chats(user["id"])
+    return {"name": (user.get("first_name") or "")[:30], "joined": not not_joined,
+            "join": join_links(not_joined) if not_joined else [],
+            "latest": get_latest_titles(), "bot": BOT_USERNAME,
+            "can_dm": bool(user.get("allows_write_to_pm"))}
+
+
+@app.route("/api/search", methods=["POST"])
+@api_call("search")
+def api_search(user, body):
+    q_raw = _str(body.get("q"), 80)
+    if len(clean_title(q_raw)) < 2:
+        return {"error": "empty"}, 400
+
+    q_text, pq, pl = parse_query(q_raw)
+    quality = body.get("quality") if body.get("quality") in QUALITY_ORDER else pq
+    lang = body.get("lang") if body.get("lang") in LANGS else pl
+    sort = body.get("sort") if body.get("sort") in SORTS else "b"
+    offset = _int(body.get("offset"), 0, 5000, 0)
+    query = safe_query(q_text)
+    if not query:
+        return {"error": "empty"}, 400
+
+    out = app_search_payload(query, quality, lang, sort, offset)
+    if not out["total"] and (quality or lang) and offset == 0:      # filters too strict → drop them
+        out = app_search_payload(query, None, None, "b", 0)
+        out["note"] = "filters_dropped"
+
+    if offset == 0:
+        if out["items"]:
+            out["tmdb"] = tmdb_card(get_tmdb_data(q_text))
+        else:
+            sug = suggest_titles(q_text, strict=False, limit=3)
+            have = {clean_title(s).lower() for s in sug}
+            out["suggest"] = sug
+            out["options"] = [c for c in tmdb_candidates(q_text, n=TMDB_OPTIONS)
+                              if clean_title(c["title"]).lower() not in have]
+    return out
+
+
+@app.route("/api/title", methods=["POST"])
+@api_call("title")
+def api_title(user, body):
+    kind = body.get("kind")
+    tid = _int(body.get("id"), 1, 10 ** 12)
+    if kind not in ("m", "t") or tid is None:
+        return {"error": "bad_request"}, 400
+
+    info = tmdb_detail(kind, tid)
+    if not info:
+        return {"error": "tmdb"}, 502
+    card = tmdb_card(info)
+
+    for name in title_variants(info["search_names"]):
+        payload = app_search_payload(name, None, None, "b", 0)
+        if payload["total"]:
+            payload.update(info=card, in_library=True)
+            return payload
+
+    mine = sb_select(REQ_TABLE, {"select": "id", "req_key": f"eq.{request_key(info, info['title'])}",
+                                 "user_id": f"eq.{user['id']}", "limit": 1})
+    return {"info": card, "in_library": False, "requested": bool(mine)}
+
+
+@app.route("/api/send", methods=["POST"])
+@api_call("send")
+def api_send(user, body):
+    mid = _int(body.get("mid"), 1, 10 ** 12)
+    cid = _int(body.get("cid"), -10 ** 14, 10 ** 14)
+    if mid is None or cid is None:
+        return {"error": "bad_request"}, 400
+
+    caption = fetch_caption(cid, mid)
+    if caption is None:                                   # not one of our files
+        return {"status": "gone"}, 404
+
+    not_joined = get_not_joined_chats(user["id"])
+    if not_joined:
+        return {"status": "join", "join": join_links(not_joined)}
+
+    if send_movie_to_user(user["id"], cid, mid, caption=caption):
+        return {"status": "sent"}
+    return {"status": "failed"}
+
+
+@app.route("/api/request", methods=["POST"])
+@api_call("request")
+def api_request(user, body):
+    tmdb = None
+    kind, tid = body.get("kind"), _int(body.get("id"), 1, 10 ** 12)
+    if kind in ("m", "t") and tid is not None:
+        tmdb = tmdb_detail(kind, tid)
+        if not tmdb:
+            return {"error": "tmdb"}, 502
+
+    status, info = request_core(user, user["id"], "Mini App", _str(body.get("name"), 80), tmdb)
+    return {"status": status, "name": info.get("name"), "count": info.get("count"), "probe": info.get("probe")}
+
+
+@app.route("/api/requests", methods=["POST"])
+@api_call("requests")
+def api_requests(user, body):
+    rows = sb_select(REQ_TABLE, {"select": "title,year,kind,ready_at", "user_id": f"eq.{user['id']}",
+                                 "order": "id.desc", "limit": 50})
+    if rows is None:
+        return {"error": "db"}, 503
+    return {"items": [{"title": r.get("title"), "year": r.get("year"), "kind": r.get("kind"),
+                       "status": "ready" if r.get("ready_at") else "waiting"} for r in rows]}
+
+
+MINI_APP_HTML = r'''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Metflix</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style nonce="__NONCE__">
+:root{--bg:#0a0e17;--bg2:#10172a;--card:#151d32;--line:#232e4a;--text:#e9edf7;--muted:#8b96b0;
+--gold:#f6b93b;--gold2:#ffd36b;--blue:#4f8cff;--green:#2ecc71;--red:#ff5d6c;--r:14px}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--text);
+font:15px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+body{padding-bottom:calc(72px + env(safe-area-inset-bottom))}
+button{font:inherit;color:inherit;border:0;background:none;cursor:pointer}
+.top{position:sticky;top:0;z-index:5;background:linear-gradient(var(--bg) 82%,rgba(10,14,23,0));
+padding:calc(10px + env(safe-area-inset-top)) 14px 10px}
+.brand{display:flex;align-items:center;gap:8px;margin-bottom:10px;font-weight:800;letter-spacing:2px;font-size:17px;color:var(--gold)}
+.brand i{font-style:normal;font-size:11px;letter-spacing:.5px;color:var(--muted);font-weight:500;margin-left:auto}
+.search{display:flex;align-items:center;gap:8px;background:var(--card);border:1px solid var(--line);
+border-radius:var(--r);padding:0 12px}
+.search:focus-within{border-color:var(--gold)}
+.search input{flex:1;min-width:0;background:none;border:0;outline:0;color:var(--text);font-size:16px;padding:13px 0}
+.search input::placeholder{color:var(--muted)}
+.search input::-webkit-search-cancel-button,.search input::-webkit-search-decoration{-webkit-appearance:none;appearance:none}
+.search button{color:var(--muted);font-size:20px;line-height:1;padding:4px}
+#view{padding:4px 14px 14px;min-height:60vh}
+.sec{margin:16px 2px 8px;color:var(--muted);font-size:12px;letter-spacing:1px;text-transform:uppercase}
+.chips{display:flex;gap:8px;overflow-x:auto;padding:2px 0 6px;scrollbar-width:none}
+.chips::-webkit-scrollbar{display:none}
+.chip{flex:none;padding:7px 13px;border-radius:99px;background:var(--card);border:1px solid var(--line);color:var(--text);font-size:13
